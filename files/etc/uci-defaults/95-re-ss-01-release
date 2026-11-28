@@ -1,0 +1,33 @@
+#!/bin/sh
+set -eu
+
+root="${IPKG_INSTROOT:-}"
+meta="$root/etc/re-ss-01-release"
+release="$root/etc/openwrt_release"
+
+[ -f "$meta" ] && [ -f "$release" ] || exit 0
+
+# shellcheck disable=SC1090
+. "$meta"
+[ -n "${RE_SS_01_LABEL:-}" ] || exit 0
+
+if grep -Fq "$RE_SS_01_LABEL" "$release"; then
+	exit 0
+fi
+
+tmp="${release}.tmp.$$"
+awk -v label="$RE_SS_01_LABEL" '
+BEGIN { updated = 0 }
+/^DISTRIB_DESCRIPTION=/ && !updated {
+	val = substr($0, 21)
+	q = substr(val, 1, 1)
+	if ((q == "'"'"'" || q == "\"") && substr(val, length(val), 1) == q && length(val) >= 2) {
+		inner = substr(val, 2, length(val) - 2)
+		printf "DISTRIB_DESCRIPTION=%s%s (%s)%s\n", q, inner, label, q
+		updated = 1
+		next
+	}
+}
+{ print }
+' "$release" > "$tmp"
+mv "$tmp" "$release"

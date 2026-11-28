@@ -19,6 +19,8 @@ bash "$repo_root/tests/test-stable-candidate.sh"
 
 bash "$repo_root/tests/test-tailscale-autostart.sh"
 
+bash "$repo_root/tests/test-firmware-release.sh"
+
 python3 "$repo_root/tests/test-dualstack-policy.py"
 
 ruby - "$repo_root" <<'RUBY'

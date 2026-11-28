@@ -210,6 +210,13 @@ jobs:
       - name: Install RE-SS-01 defaults
         run: cp -a files/. openwrt/files/
 
+      - name: Stamp RE-SS-01 firmware release
+        run: |
+          bash .github/scripts/stamp-firmware-release.sh openwrt/files \
+            "${{ steps.variant.outputs.variant }}" \
+            "${{ steps.variant.outputs.version }}" \
+            "${{ github.sha }}"
+
       - name: Prepare RE-SS-01 management plugins
         if: ${{ steps.variant.outputs.variant == 'istore' }}
         run: bash .github/scripts/prepare-management-plugins.sh openwrt
