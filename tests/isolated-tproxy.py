@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 
 
 def endpoint(mode, cert=None, key=None):
@@ -119,7 +120,7 @@ def main():
             for family in ('-4','-6'):
                 ip(router,family,'rule','add','pref','1357','fwmark','0x50535732','lookup','999')
                 ip(router,family,'route','add','local','0.0.0.0/0' if family=='-4' else '::/0','dev','lo','table','999')
-            cmd(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-keyout',str(td/'key'),'-out',str(td/'cert'),'-subj','/CN=lab.invalid','-days','1'])
+            cmd(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-keyout',str(td/'key'),'-out',str(td/'cert'),'-subj','/CN=lab.invalid','-addext','subjectAltName=DNS:lab.invalid','-days','1'])
             for name,mode in [(server,'server'),(router,'proxy')]:
                 p=sp.Popen(['ip','netns','exec',name,sys.executable,'-u',self_path,mode,*([str(td/'cert'),str(td/'key')] if mode=='server' else [])],stdout=sp.PIPE,stderr=open(td/(mode+'.err'),'w'),text=True)
                 processes.append(p)
@@ -167,7 +168,40 @@ def main():
             assert 'to 203.0.113.0/24' not in ip(router,'-4','rule','show').stdout
             assert ns(router,'sysctl','-n','net.ipv4.conf.all.rp_filter').stdout.strip()=='1'
             print('LAN prefix change + repeated stop: passed; source validation preserved',flush=True)
-            print('NOT TESTED: actual PassWall2/Xray node/DNS routing, NSS hardware, QUIC application protocol, flashed device',flush=True)
+            if len(sys.argv) == 4:
+                refresh('start')
+                xray = str(Path(sys.argv[3]).resolve())
+                probe = str(Path(self_path).with_name('quic-probe.py'))
+                identity = str(uuid.uuid4())
+                node = {'inbounds':[{'listen':'198.18.0.2','port':14443,'protocol':'vless',
+                         'settings':{'clients':[{'id':identity}],'decryption':'none'}}],
+                        'outbounds':[{'protocol':'freedom'}]}
+                gateway = {'inbounds':[{'listen':'::','port':12346,'protocol':'tunnel',
+                            'settings':{'allowedNetwork':'tcp,udp','followRedirect':True},
+                            'streamSettings':{'sockopt':{'tproxy':'tproxy'}}}],
+                           'outbounds':[{'protocol':'vless','settings':{'vnext':[{
+                               'address':'198.18.0.2','port':14443,
+                               'users':[{'id':identity,'encryption':'none'}]}]}}]}
+                for name, config, role in [(server,node,'lab-node'),(router,gateway,'lab-gateway')]:
+                    path = td/(role+'.json')
+                    path.write_text(json.dumps(config))
+                    ns(name,xray,'run','-test','-c',str(path))
+                    log = open(td/(role+'.log'),'w')
+                    processes.append(sp.Popen(['ip','netns','exec',name,xray,'run','-c',str(path)],stdout=log,stderr=log))
+                quic = sp.Popen(['ip','netns','exec',server,sys.executable,'-u',probe,'server',str(td/'cert'),str(td/'key')],stdout=sp.PIPE,text=True)
+                processes.append(quic)
+                assert quic.stdout.readline().strip() == 'READY'
+                ns(router,'nft','flush','chain','inet','passwall2','prerouting')
+                for addr,want in [('198.18.0.2','192.0.2.2'),('2001:db8:2::2','2001:db8:1::2')]:
+                    observed = ns(client,sys.executable,probe,'client',str(td/'cert'),addr).stdout.strip()
+                    assert observed == want+' quic-ok',observed
+                ns(router,'nft','-f','-',data='add rule inet passwall2 prerouting iifname "lan-test" meta l4proto {tcp,udp} th dport {443,4443} ct mark set 0x50535732 meta mark set 0x50535732 tproxy to :12346 accept\n')
+                for family,address in [(4,'198.18.0.2'),(6,'2001:db8:2::2')]:
+                    assert tls(family).stdout == address
+                    observed = ns(client,sys.executable,probe,'client',str(td/'cert'),address).stdout.strip()
+                    assert observed == address+' quic-ok',observed
+                    print(f'IPv{family} TLS + authenticated QUIC stream via Xray VLESS exit={address}; direct control passed',flush=True)
+            print('Not exercised here: hardware NSS, installed PassWall2 user configuration, Reality/Hysteria2 nodes or device boot',flush=True)
         finally:
             for p in processes: p.terminate()
             for p in processes: p.wait(timeout=5)

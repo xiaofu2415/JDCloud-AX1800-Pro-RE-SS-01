@@ -15,6 +15,10 @@ name: Build JDCloud RE-SS-01
         description: Publish a GitHub Release (disable for artifact-only validation)
         type: boolean
         default: true
+      validation_only:
+        description: Run isolated compatibility tests only
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -39,8 +43,9 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.27.3'
+          cache: false
       - name: Install isolated networking test tools
-        run: sudo apt-get update && sudo apt-get install -y nftables iproute2 curl openssl
+        run: sudo apt-get update && sudo apt-get install -y nftables iproute2 curl openssl python3-venv
       - name: Check builder and runtime policy tests
         run: bash tests/test-builder.sh
       - name: Verify and test the exact patched Tailscale source
@@ -54,8 +59,19 @@ jobs:
           go test ./util/linuxfw -run '^TestREConnmarkMerge$' -count=1 -v
           go test -c -o /tmp/re-ss-01-linuxfw.test ./util/linuxfw
           sudo python3 "$GITHUB_WORKSPACE/tests/isolated-tproxy.py" /tmp/re-ss-01-linuxfw.test "$GITHUB_WORKSPACE/files/usr/libexec/re-ss-01-tproxy-return"
+      - name: Check dual-stack TLS and QUIC through a real isolated Xray node
+        run: |
+          curl --fail --location --retry 3 -o /tmp/xray.tar.gz https://codeload.github.com/XTLS/Xray-core/tar.gz/v26.10.21
+          echo '44ef4874529a03848c90f1fdcfb763350fbc5f1de741ec90e0024d651df25650  /tmp/xray.tar.gz' | sha256sum -c -
+          mkdir /tmp/rc5-xray
+          tar -xzf /tmp/xray.tar.gz -C /tmp/rc5-xray --strip-components=1
+          (cd /tmp/rc5-xray && go build -o /tmp/rc5-xray-test ./main)
+          python3 -m venv /tmp/quic-env
+          /tmp/quic-env/bin/pip install 'aioquic==1.2.0'
+          sudo /tmp/quic-env/bin/python "$GITHUB_WORKSPACE/tests/isolated-tproxy.py" /tmp/re-ss-01-linuxfw.test "$GITHUB_WORKSPACE/files/usr/libexec/re-ss-01-tproxy-return" /tmp/rc5-xray-test
 
   build:
+    if: ${{ !inputs.validation_only }}
     needs: dualstack-tests
     name: Build firmware
     runs-on: ubuntu-22.04
