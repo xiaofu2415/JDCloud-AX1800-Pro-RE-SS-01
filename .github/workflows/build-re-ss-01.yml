@@ -28,7 +28,35 @@ env:
   TZ: Asia/Taipei
 
 jobs:
+  dualstack-tests:
+    name: Isolated dual-stack regression
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.3'
+      - name: Install isolated networking test tools
+        run: sudo apt-get update && sudo apt-get install -y nftables iproute2 curl openssl
+      - name: Check builder and runtime policy tests
+        run: bash tests/test-builder.sh
+      - name: Verify and test the exact patched Tailscale source
+        run: |
+          curl --fail --location --retry 3 -o /tmp/tailscale.tar.gz https://codeload.github.com/tailscale/tailscale/tar.gz/v1.104.1
+          echo 'bf868b2b1a46b9485d55bcda12c2d7573279ce4474bc6d607f42f1495db36ed8  /tmp/tailscale.tar.gz' | sha256sum -c -
+          tar -xzf /tmp/tailscale.tar.gz -C /tmp
+          cd /tmp/tailscale-1.104.1
+          patch -p1 < "$GITHUB_WORKSPACE/patches/tailscale/950-connmark-preserve-foreign-bits.patch"
+          cp "$GITHUB_WORKSPACE/tests/tailscale-connmark_test.go" util/linuxfw/re_ss_01_connmark_test.go
+          go test ./util/linuxfw -run '^TestREConnmarkMerge$' -count=1 -v
+          go test -c -o /tmp/re-ss-01-linuxfw.test ./util/linuxfw
+          sudo python3 "$GITHUB_WORKSPACE/tests/isolated-tproxy.py" /tmp/re-ss-01-linuxfw.test "$GITHUB_WORKSPACE/files/usr/libexec/re-ss-01-tproxy-return"
+
   build:
+    needs: dualstack-tests
     name: Build firmware
     runs-on: ubuntu-22.04
     timeout-minutes: 360
@@ -129,6 +157,9 @@ jobs:
 
       - name: Harden PassWall2 Xray runtime link
         run: bash .github/scripts/harden-passwall2-xray.sh openwrt/feeds/passwall2/luci-app-passwall2
+
+      - name: Install reviewed dual-stack compatibility fixes
+        run: python3 .github/scripts/prepare-dualstack-compat.py openwrt
 
       - name: Harden PassWall2 default shunt mappings
         run: bash .github/scripts/harden-passwall2-shunt-defaults.sh openwrt/feeds/passwall2/luci-app-passwall2/root/usr/share/passwall2/0_default_config

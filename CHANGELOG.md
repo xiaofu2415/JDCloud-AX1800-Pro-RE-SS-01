@@ -2,6 +2,12 @@
 
 本文件按产品版本记录用户可见变化。Argon 与 iStoreOS Dashboard 使用独立版本线。
 
+## 0.1.0-rc.5
+
+- 在 Tailscale 1.104.1 nftables 生成器中同时修复 packet/conntrack 标记的覆盖问题，保留其他组件的标记位，解决已定位的 PassWall2 IPv6 后续包标记截断机制。
+- 固定 PassWall2 feed，移除其新加入的全局关闭源校验行为。按当前 LAN 前缀和实际策略优先级生成、清理 IPv4 TPROXY 回程规则；识别并备份迁移交接中的旧补丁。
+- 增加 Linux 网络命名空间的双栈 TLS/UDP、源校验对照和重载测试。未做 RC5 真机刷写/NSS/QUIC 验收，不强开 IPv6 代理、不改变现有节点与分流。详情见 [双栈修复说明](docs/DUALSTACK-RC5.md)。
+
 ## 0.1.0-rc.4
 
 - 保留配置升级时，沿用 LibWrt 备份记录的 Tailscale 开机自启选择：已启用的继续启用，原先禁用的保持禁用。全新安装或不保留配置升级时，默认关闭自启。

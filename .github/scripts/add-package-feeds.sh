@@ -57,7 +57,7 @@ add_exact_feed() {
 }
 
 add_feed passwall_packages https://github.com/xiaorouji/openwrt-passwall-packages.git main
-add_feed passwall2 https://github.com/Openwrt-Passwall/openwrt-passwall2.git main
+add_exact_feed passwall2 https://github.com/Openwrt-Passwall/openwrt-passwall2.git 47d9e2846ae5721525f2e36486469bc76d7a904f
 add_feed mosdns https://github.com/sbwml/luci-app-mosdns.git v5
 
 if [[ "$variant" == "istore" ]]; then

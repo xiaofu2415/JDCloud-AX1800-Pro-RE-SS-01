@@ -1,0 +1,5 @@
+#!/bin/sh
+# Only refresh an already active proxy's owned policy after address changes.
+case "$ACTION" in ifup|ifupdate|ifdown) ;; *) exit 0;; esac
+[ -f /tmp/etc/passwall2/re-ss-01-return/rules ] || exit 0
+/usr/libexec/re-ss-01-tproxy-return sync

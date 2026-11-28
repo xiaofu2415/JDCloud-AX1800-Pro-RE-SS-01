@@ -1,0 +1,21 @@
+#!/bin/sh
+set -eu
+# Retire only the precise temporary field workaround, preserving a backup.
+# Unknown/user-edited nftables includes are left alone.
+root="${PW2_MIGRATION_ROOT:-}"
+file="$root/etc/nftables.d/95-pw2-lan-restore-mark.nft"
+[ -f "$file" ] || exit 0
+if awk '
+NF == 0 {next}
+{gsub(/^[ \t]+|[ \t]+$/, ""); n++}
+n==1 && $0=="chain pw2_lan_restore_mark {" {ok++; next}
+n==2 && $0=="type filter hook prerouting priority -140; policy accept;" {ok++; next}
+n==3 && $0 ~ /^iifname "[A-Za-z0-9_.:-]+" meta l4proto \{ tcp, udp \} ct direction original ct mark 0x50535732 meta mark 0x00530000 counter meta mark set 0x50535732 comment "Restore truncated PassWall2 mark only"$/ {ok++; next}
+n==4 && $0=="}" {ok++; next}
+END {exit !(n==4 && ok==4)}' "$file"; then
+	mkdir -p "$root/etc/re-ss-01-migrations"
+	chmod 700 "$root/etc/re-ss-01-migrations"
+	mv "$file" "$root/etc/re-ss-01-migrations/95-pw2-lan-restore-mark.nft.disabled"
+	# No replacement restore chain is necessary: the Tailscale generator is fixed.
+	nft delete chain inet fw4 pw2_lan_restore_mark 2>/dev/null || true
+fi

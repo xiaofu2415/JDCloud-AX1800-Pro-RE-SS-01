@@ -1,0 +1,85 @@
+#!/bin/sh
+# PassWall2 owns this helper's rules; no global rp_filter/sysctl changes.
+set -e
+state_dir="${PW2_RETURN_STATE_DIR:-/tmp/etc/passwall2/re-ss-01-return}"
+network_lib="${PW2_NETWORK_LIB:-/lib/functions/network.sh}"
+mkdir -p "$state_dir"
+chmod 700 "$state_dir"
+lock="$state_dir/lock"
+attempt=0
+until mkdir "$lock" 2>/dev/null; do
+	attempt=$((attempt + 1))
+	[ "$attempt" -lt 50 ] || exit 1
+	sleep 0.1
+done
+trap 'rmdir "$lock"' EXIT
+valid_prefix() { echo "$1" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}/([0-9]|[12][0-9]|3[0-2])$'; }
+cleanup() {
+	[ -f "$state_dir/rules" ] || return 0
+	while read -r saved_priority saved_prefix saved_mark; do
+		case "$saved_priority" in ''|*[!0-9]*) continue;; esac
+		valid_prefix "$saved_prefix" || continue
+		[ "$saved_mark" = 0x50535732 ] || continue
+		ip -4 rule del priority "$saved_priority" to "$saved_prefix" fwmark "$saved_mark/0xffffffff" lookup main 2>/dev/null || true
+	done < "$state_dir/rules"
+	rm -f "$state_dir/rules"
+}
+case "${1:-}" in
+stop) cleanup; exit 0;;
+start|sync) ;;
+*) echo 'Usage: re-ss-01-tproxy-return {start|sync|stop} [MARK]' >&2; exit 2;;
+esac
+mark="${2:-0x50535732}"
+[ "$mark" = 0x50535732 ] || exit 1
+# Discover the real installed proxy policy; never reserve a fixed preference.
+proxy_priority="$(ip -4 rule show | awk '/fwmark 0x50535732(\/0xffffffff)? .*lookup 999/ { sub(/:$/, "", $1); if (!p || $1+0 < p) p=$1+0 } END {if(p) print p}')"
+[ -n "$proxy_priority" ] || { cleanup; exit 0; }
+. "$network_lib"
+prefixes="$state_dir/prefixes.new"
+: > "$prefixes"
+# LAN zone networks can name any logical interfaces and physical devices.
+for zone in $(uci -q show firewall | sed -n 's/^firewall\.\([^.=]*\)=zone$/\1/p'); do
+	[ "$(uci -q get "firewall.$zone.name" || true)" = lan ] || continue
+	for network in $(uci -q get "firewall.$zone.network" || true); do
+		device=''
+		network_get_device device "$network" || continue
+		[ -n "$device" ] || continue
+		ip -4 route show table main dev "$device" scope link | awk '$1 ~ /^[0-9]+\./ && $1 ~ /\// {print $1}' >> "$prefixes"
+	done
+done
+sort -u "$prefixes" > "$state_dir/prefixes"
+rm -f "$prefixes"
+# The legacy UCI rule is removed only when its exact shape and LAN destination
+# are recognized. A backup retains the original user-visible configuration.
+legacy=network.pw2_lan_mark_return
+if [ "$(uci -q get "$legacy" || true)" = rule ] &&
+	[ "$(uci -q get "$legacy.mark" || true)" = "$mark" ] &&
+	[ "$(uci -q get "$legacy.lookup" || true)" = main ]; then
+	legacy_dest="$(uci -q get "$legacy.dest" || true)"
+	legacy_pref="$(uci -q get "$legacy.priority" || true)"
+	case "$legacy_pref" in ''|*[!0-9]*) legacy_pref='';; esac
+	unknown="$(uci -q show "$legacy" | awk '$0 !~ /^network\.pw2_lan_mark_return=rule$/ && $0 !~ /^network\.pw2_lan_mark_return\.(mark|lookup|dest|priority)=/')"
+	if [ -z "$(uci -q changes network)" ] && [ -z "$unknown" ] && [ -n "$legacy_pref" ] && grep -Fxq "$legacy_dest" "$state_dir/prefixes"; then
+		backup="${PW2_MIGRATION_DIR:-/etc/re-ss-01-migrations}"
+		mkdir -p "$backup"; chmod 700 "$backup"
+		uci -q show "$legacy" > "$backup/pw2_lan_mark_return.uci"
+		chmod 600 "$backup/pw2_lan_mark_return.uci"
+		uci -q delete "$legacy"
+		uci -q commit network
+		ip -4 rule del priority "$legacy_pref" to "$legacy_dest" fwmark "$mark/0xffffffff" lookup main 2>/dev/null || true
+	fi
+fi
+cleanup
+: > "$state_dir/rules"
+while read -r prefix; do
+	valid_prefix "$prefix" || continue
+	# Coexist with a user-owned or not-yet-migrated equivalent policy.
+	if ip -4 rule show | awk -v dest="$prefix" -v upper="$proxy_priority" '$2=="from" && /lookup main/ && /fwmark 0x50535732(\/0xffffffff)?/ {sub(/:$/, "", $1); for(i=1;i<NF;i++) if($i=="to" && $(i+1)==dest && $1+0 < upper+0) found=1} END {exit !found}'; then
+		continue
+	fi
+	priority=$((proxy_priority - 1))
+	while ip -4 rule show | grep -Eq "^${priority}:"; do priority=$((priority - 1)); done
+	[ "$priority" -gt 0 ] || { cleanup; exit 1; }
+	if ! ip -4 rule add priority "$priority" to "$prefix" fwmark "$mark/0xffffffff" lookup main; then cleanup; exit 1; fi
+	printf '%s %s %s\n' "$priority" "$prefix" "$mark" >> "$state_dir/rules"
+done < "$state_dir/prefixes"

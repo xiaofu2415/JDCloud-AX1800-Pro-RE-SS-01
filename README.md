@@ -9,9 +9,9 @@
 | 变体 | 产品版本 | 状态 | 登录后的页面 | 发布策略 |
 | --- | --- | --- | --- | --- |
 | Argon | `1.0.0` | 稳定版 | 标准 LuCI 页面使用 Argon | 正式发布，可设为 GitHub Latest |
-| iStoreOS Dashboard | `0.1.0-rc.4` | 稳定候选版 | QuickStart 首页；其他 LuCI 页面使用 Argon | Prerelease，验收通过后再转正式版 |
+| iStoreOS Dashboard | `0.1.0-rc.5` | 稳定候选版 | QuickStart 首页；其他 LuCI 页面使用 Argon | Prerelease，验收通过后再转正式版 |
 
-Argon 仍是稳定推荐，直到 iStore beta/RC 完成真机硬件验证；`0.1.0-rc.4` 完成验收后才能替代当前 Argon 稳定版。
+Argon 仍是稳定推荐，直到 iStore beta/RC 完成真机硬件验证；`0.1.0-rc.5` 完成验收后才能替代当前 Argon 稳定版。
 
 iStore 可以显示软件列表，但其中单个应用不保证兼容 LibWrt 25.12 或 RE-SS-01。构建成功也不等于真机兼容；beta 必须完成物理设备验收后才能合并到 `main`。
 
@@ -34,6 +34,8 @@ iStore 变体另外包含 QuickStart、iStore、Samba 和 LuCI Web 终端。Quic
 iStore 版全新安装时，Tailscale 开机自启默认关闭；使用本项目支持的 LibWrt 保留配置升级时，沿用升级前的自启选择。
 
 ## 使用指南
+
+- [RC5 双栈修复与验收边界](docs/DUALSTACK-RC5.md)：Tailscale 标记合并、TPROXY LAN 回程、旧补丁迁移与 ttyd 正确路径。
 
 - [变体说明](docs/VARIANTS.md)：组件、首页、默认服务、资源与成熟度差异。
 - [构建指南](docs/BUILD.md)：手动选择变体、更新版本和处理失败。
