@@ -2,6 +2,13 @@
 
 本文件按产品版本记录用户可见变化。Argon 与 iStoreOS Dashboard 使用独立版本线。
 
+## 0.1.0-rc.6
+
+- 固件版本信息展示：LuCI 状态页「固件版本」自动追加当前产品版本号（如 `RE-SS-01 istore v0.1.0-rc.6`），便于刷机后快速核对。
+- 新增内置 `luci-app-netaudit`（网络审计）与本地模式 `netifyd`（仅监听 `br-lan`，关闭云端上报）：提供实时设备↔路由器↔去向可视化拓扑、流式 `geosite.dat` 自动应用分类（1,400+ 品牌）与自定义覆盖、PassWall2/Xray 日志与 conntrack 双信号代理/直连精准分流标注，以及 IPv6 分流识别与「IPv4 代理 / IPv6 绕过」泄露检测。
+- 移除 `luci-app-samba4`、`samba4-server` 与 `wsdd2` 以降低固件体积与常驻开销；保留 `block-mount` 支撑 `/mnt/storage` 与 swap 挂载。
+- 修复 `tests/isolated-tproxy.py` 中 Xray 双栈测试的 IPv4/IPv6 TPROXY 分离监听问题。
+
 ## 0.1.0-rc.5
 
 - 在 Tailscale 1.104.1 nftables 生成器中同时修复 packet/conntrack 标记的覆盖问题，保留其他组件的标记位，解决已定位的 PassWall2 IPv6 后续包标记截断机制。

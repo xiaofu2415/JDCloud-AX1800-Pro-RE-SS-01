@@ -43,7 +43,7 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 # Verify stamping for both variants and rejection of invalid inputs.
-for variant_case in "argon:1.0.0" "istore:0.1.0-rc.5"; do
+for variant_case in "argon:1.0.0" "istore:0.1.0-rc.6"; do
   variant="${variant_case%%:*}"
   version="${variant_case#*:}"
   root="$tmp/$variant"

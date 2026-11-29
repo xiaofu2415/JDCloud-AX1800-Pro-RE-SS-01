@@ -176,9 +176,13 @@ def main():
                 node = {'inbounds':[{'listen':'198.18.0.2','port':14443,'protocol':'vless',
                          'settings':{'clients':[{'id':identity}],'decryption':'none'}}],
                         'outbounds':[{'protocol':'freedom'}]}
-                gateway = {'inbounds':[{'listen':'::','port':12346,'protocol':'tunnel',
-                            'settings':{'allowedNetwork':'tcp,udp','followRedirect':True},
-                            'streamSettings':{'sockopt':{'tproxy':'tproxy'}}}],
+                gateway = {'inbounds':[
+                            {'tag':'tproxy-v4','listen':'0.0.0.0','port':12346,'protocol':'tunnel',
+                             'settings':{'allowedNetwork':'tcp,udp','followRedirect':True},
+                             'streamSettings':{'sockopt':{'tproxy':'tproxy'}}},
+                            {'tag':'tproxy-v6','listen':'::','port':12347,'protocol':'tunnel',
+                             'settings':{'allowedNetwork':'tcp,udp','followRedirect':True},
+                             'streamSettings':{'sockopt':{'tproxy':'tproxy'}}}],
                            'outbounds':[{'protocol':'vless','settings':{'vnext':[{
                                'address':'198.18.0.2','port':14443,
                                'users':[{'id':identity,'encryption':'none'}]}]}}]}
@@ -188,6 +192,7 @@ def main():
                     ns(name,xray,'run','-test','-c',str(path))
                     log = open(td/(role+'.log'),'w')
                     processes.append(sp.Popen(['ip','netns','exec',name,xray,'run','-c',str(path)],stdout=log,stderr=log))
+                time.sleep(.5)
                 quic = sp.Popen(['ip','netns','exec',server,sys.executable,'-u',probe,'server',str(td/'cert'),str(td/'key')],stdout=sp.PIPE,text=True)
                 processes.append(quic)
                 assert quic.stdout.readline().strip() == 'READY'
@@ -195,7 +200,10 @@ def main():
                 for addr,want in [('198.18.0.2','192.0.2.2'),('2001:db8:2::2','2001:db8:1::2')]:
                     observed = ns(client,sys.executable,probe,'client',str(td/'cert'),addr).stdout.strip()
                     assert observed == want+' quic-ok',observed
-                ns(router,'nft','-f','-',data='add rule inet passwall2 prerouting iifname "lan-test" meta l4proto {tcp,udp} th dport {443,4443} ct mark set 0x50535732 meta mark set 0x50535732 tproxy to :12346 accept\n')
+                ns(router,'nft','-f','-',data=(
+                    'add rule inet passwall2 prerouting iifname "lan-test" meta nfproto ipv4 meta l4proto {tcp,udp} th dport {443,4443} ct mark set 0x50535732 meta mark set 0x50535732 tproxy ip to :12346 accept\n'
+                    'add rule inet passwall2 prerouting iifname "lan-test" meta nfproto ipv6 meta l4proto {tcp,udp} th dport {443,4443} ct mark set 0x50535732 meta mark set 0x50535732 tproxy ip6 to :12347 accept\n'
+                ))
                 for family,address in [(4,'198.18.0.2'),(6,'2001:db8:2::2')]:
                     assert tls(family).stdout == address
                     observed = ns(client,sys.executable,probe,'client',str(td/'cert'),address).stdout.strip()
