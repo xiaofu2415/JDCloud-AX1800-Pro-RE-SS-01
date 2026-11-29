@@ -33,9 +33,9 @@ case "$variant" in
       luci-app-store \
       quickstart \
       luci-app-quickstart \
-      luci-app-samba4 \
-      samba4-server \
-      block-mount
+      block-mount \
+      netifyd \
+      luci-app-netaudit
     ;;
   *)
     echo "unknown required-package variant: $variant" >&2

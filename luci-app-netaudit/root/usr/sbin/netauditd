@@ -1,0 +1,1024 @@
+#!/usr/bin/env lua
+-- netauditd: Lightweight resident DPI flow aggregator for OpenWrt / LibWrt
+-- Subscribes to netifyd Unix socket (/var/run/netifyd/netifyd.sock),
+-- correlates with DHCP leases, ARP/neighbor tables, and conntrack,
+-- and atomically publishes /var/run/netaudit/state.json every 2 seconds.
+
+local nixio = require "nixio"
+local fs    = require "nixio.fs"
+local json  = require "luci.jsonc"
+
+local VERSION       = "0.1.0"
+local NETIFYD_SOCK  = os.getenv("NETAUDIT_NETIFYD_SOCK") or "/var/run/netifyd/netifyd.sock"
+local STATE_DIR     = os.getenv("NETAUDIT_STATE_DIR") or "/var/run/netaudit"
+local STATE_FILE    = STATE_DIR .. "/state.json"
+local STATE_TMP     = STATE_DIR .. "/state.json.tmp"
+local DHCP_LEASES   = os.getenv("NETAUDIT_DHCP_LEASES") or "/tmp/dhcp.leases"
+local ARP_FILE      = os.getenv("NETAUDIT_ARP_FILE") or "/proc/net/arp"
+local CONNTRACK_FILE = os.getenv("NETAUDIT_CONNTRACK_FILE") or "/proc/net/nf_conntrack"
+local LAN_IFACE     = os.getenv("NETAUDIT_LAN_IFACE") or "br-lan"
+local TICK_SEC      = tonumber(os.getenv("NETAUDIT_TICK_SEC")) or 2
+local FLOW_TTL_SEC  = 120
+local MAX_FLOWS     = 600
+local MAX_DNS_HINTS = 256
+local CHECKPOINT_INTERVAL = 60
+
+---------------------------------------------------------------------
+-- Helpers
+---------------------------------------------------------------------
+
+local function mkdir_p(path)
+	if not fs.stat(path) then
+		fs.mkdirr(path)
+	end
+end
+
+local function read_file(path)
+	return fs.readfile(path)
+end
+
+local function write_atomic(target, tmp, content)
+	local ok = fs.writefile(tmp, content)
+	if ok then
+		fs.rename(tmp, target)
+	end
+	return ok
+end
+
+local function trim(s)
+	return (s or ""):gsub("^%s+", ""):gsub("%s+$", "")
+end
+
+local function get_lan_mac()
+	local m = read_file("/sys/class/net/" .. LAN_IFACE .. "/address")
+	if m then return trim(m):lower() end
+	return ""
+end
+
+local function today_str(now)
+	return os.date("%Y-%m-%d", now)
+end
+
+local function get_storage_dir()
+	if os.getenv("NETAUDIT_PERSIST_DIR") then
+		return os.getenv("NETAUDIT_PERSIST_DIR")
+	end
+	if fs.stat("/mnt/storage", "type") == "dir" then
+		return "/mnt/storage/netaudit"
+	end
+	return STATE_DIR
+end
+
+local function is_local_or_multicast_ip(ip)
+	if not ip or ip == "" then return true end
+	if ip:match("^127%.") or ip:match("^169%.254%.") then return true end
+	if ip:match("^224%.") or ip:match("^239%.") or ip == "255.255.255.255" then return true end
+	if ip:match("^fe80:") or ip:match("^ff") or ip == "::1" then return true end
+	return false
+end
+
+local function is_lan_ip(ip)
+	if not ip or ip == "" then return false end
+	if ip:match("^192%.168%.") or ip:match("^10%.") then return true end
+	local second = ip:match("^172%.(%d+)%.")
+	if second then
+		local n = tonumber(second)
+		if n and n >= 16 and n <= 31 then return true end
+	end
+	return false
+end
+
+---------------------------------------------------------------------
+-- Smart Domain / SNI -> Friendly App & Service Classifier
+-- Prioritizes host_server_name / ssl.client_sni over nDPI guesses
+---------------------------------------------------------------------
+
+local DOMAIN_RULES = {
+	-- Messaging & Social (CN & Global)
+	{ "%.weixin%.qq%.com$",         "wechat",     "微信" },
+	{ "%.wechat%.com$",             "wechat",     "微信" },
+	{ "%.wx%.qq%.com$",             "wechat",     "微信" },
+	{ "%.qpic%.cn$",                "wechat",     "微信" },
+	{ "%.servicewechat%.com$",      "wechat",     "微信" },
+	{ "%.qq%.com$",                 "tencent",    "Tencent" },
+	{ "%.tencent%.com$",            "tencent",    "Tencent" },
+	{ "%.gtimg%.cn$",               "tencent",    "Tencent" },
+	{ "%.myqcloud%.com$",           "tencent",    "Tencent" },
+	{ "%.feishu%.cn$",              "feishu",     "Feishu" },
+	{ "%.larkoffice%.com$",         "lark",       "Lark" },
+	{ "%.larksuite%.com$",          "lark",       "Lark" },
+	{ "%.bytedance%.com$",          "bytedance",  "字节跳动" },
+	{ "%.byteimg%.com$",            "bytedance",  "字节跳动" },
+	{ "%.douyin%.com$",             "douyin",     "抖音" },
+	{ "%.tiktok%.com$",             "tiktok",     "TikTok" },
+	{ "%.tiktokcdn%.com$",          "tiktok",     "TikTok" },
+	{ "%.telegram%.org$",           "telegram",   "Telegram" },
+	{ "%.t%.me$",                   "telegram",   "Telegram" },
+	{ "%.whatsapp%.net$",           "whatsapp",   "WhatsApp" },
+	{ "%.whatsapp%.com$",           "whatsapp",   "WhatsApp" },
+	{ "%.discord%.com$",            "discord",    "Discord" },
+	{ "%.discordapp%.com$",         "discord",    "Discord" },
+	{ "%.x%.com$",                  "x",          "X" },
+	{ "%.twitter%.com$",            "x",          "X" },
+	{ "%.twimg%.com$",              "x",          "X" },
+
+	-- AI Services
+	{ "chatgpt%.com$",              "openai",     "ChatGPT" },
+	{ "%.openai%.com$",             "openai",     "OpenAI" },
+	{ "%.oaistatic%.com$",          "openai",     "OpenAI" },
+	{ "%.anthropic%.com$",          "anthropic",  "Claude" },
+	{ "claude%.ai$",                "anthropic",  "Claude" },
+	{ "%.deepseek%.com$",           "deepseek",   "DeepSeek" },
+	{ "gemini%.google%.com$",       "google_ai",  "Gemini" },
+	{ "%.googleapis%.com$",         "google",     "Google" },
+
+	-- Apple
+	{ "%.apple%.com$",              "apple",      "Apple 服务" },
+	{ "%.icloud%.com$",             "apple",      "Apple 服务" },
+	{ "%.icloud%-content%.com$",    "apple",      "Apple 服务" },
+	{ "%.mzstatic%.com$",           "apple",      "Apple 服务" },
+	{ "%.cdn%-apple%.com$",         "apple",      "Apple 服务" },
+	{ "%.aaplimg%.com$",            "apple",      "Apple 服务" },
+
+	-- Google / YouTube
+	{ "%.youtube%.com$",            "youtube",    "YouTube" },
+	{ "%.googlevideo%.com$",        "youtube",    "YouTube" },
+	{ "%.ytimg%.com$",              "youtube",    "YouTube" },
+	{ "%.google%.com$",             "google",     "Google" },
+	{ "%.gstatic%.com$",            "google",     "Google" },
+	{ "%.googleusercontent%.com$",  "google",     "Google" },
+	{ "%.gvt1%.com$",               "google",     "Google" },
+	{ "%.gvt2%.com$",               "google",     "Google" },
+
+	-- Cloud / Dev / CDN
+	{ "%.cloudflare%.com$",         "cloudflare", "Cloudflare" },
+	{ "%.cloudflare%-dns%.com$",    "cloudflare", "Cloudflare" },
+	{ "%.workers%.dev$",            "cloudflare", "Cloudflare" },
+	{ "%.github%.com$",             "github",     "GitHub" },
+	{ "%.githubusercontent%.com$",  "github",     "GitHub" },
+	{ "%.githubassets%.com$",       "github",     "GitHub" },
+	{ "%.amazonaws%.com$",          "amazon",     "Amazon" },
+	{ "%.amazon%.com$",             "amazon",     "Amazon" },
+	{ "%.microsoft%.com$",          "microsoft",  "Microsoft" },
+	{ "%.msedge%.net$",             "microsoft",  "Microsoft" },
+	{ "%.windows%.com$",            "microsoft",  "Microsoft" },
+	{ "%.live%.com$",               "microsoft",  "Microsoft" },
+	{ "%.office%.com$",             "microsoft",  "Microsoft" },
+	{ "%.office365%.com$",          "microsoft",  "Microsoft" },
+	{ "%.akamai%.net$",             "akamai",     "Akamai" },
+	{ "%.akamaized%.net$",          "akamai",     "Akamai" },
+	{ "%.fastly%.net$",             "fastly",     "Fastly" },
+
+	-- CN Ecosystem & IoT
+	{ "%.xiaomi%.com$",             "xiaomi",     "小米" },
+	{ "%.mi%.com$",                 "xiaomi",     "小米" },
+	{ "%.miui%.com$",               "xiaomi",     "小米" },
+	{ "%.io%.mi%.com$",             "xiaomi",     "小米 IoT" },
+	{ "%.huawei%.com$",             "huawei",     "华为" },
+	{ "%.hicloud%.com$",            "huawei",     "华为" },
+	{ "%.dbankcloud%.com$",         "huawei",     "华为" },
+	{ "%.heytap%.com$",             "oppo",       "OPPO" },
+	{ "%.coloros%.com$",            "oppo",       "OPPO" },
+	{ "%.oppomobile%.com$",         "oppo",       "OPPO" },
+	{ "%.taobao%.com$",             "alibaba",    "淘宝 / 阿里" },
+	{ "%.tmall%.com$",              "alibaba",    "淘宝 / 阿里" },
+	{ "%.alicdn%.com$",             "alibaba",    "阿里" },
+	{ "%.aliyuncs%.com$",           "alibaba",    "阿里云" },
+	{ "%.alipay%.com$",             "alipay",     "支付宝" },
+	{ "%.jd%.com$",                 "jd",         "京东" },
+	{ "%.360buyimg%.com$",          "jd",         "京东" },
+	{ "%.bilibili%.com$",           "bilibili",   "哔哩哔哩" },
+	{ "%.hdslb%.com$",              "bilibili",   "哔哩哔哩" },
+	{ "%.bilivideo%.com$",          "bilibili",   "哔哩哔哩" },
+	{ "%.baidu%.com$",              "baidu",      "百度" },
+	{ "%.bdstatic%.com$",           "baidu",      "百度" },
+	{ "%.163%.com$",                "netease",    "网易" },
+	{ "%.126%.net$",                "netease",    "网易" },
+	{ "%.pinduoduo%.com$",          "pdd",        "拼多多" },
+	{ "%.yangkeduo%.com$",          "pdd",        "拼多多" },
+	{ "%.xiaohongshu%.com$",        "xhs",        "小红书" },
+	{ "%.xhscdn%.com$",             "xhs",        "小红书" },
+	{ "%.zhihu%.com$",              "zhihu",      "知乎" },
+	{ "%.weibo%.com$",              "weibo",      "微博" },
+
+	-- Media / Gaming / VPN
+	{ "%.netflix%.com$",            "netflix",    "Netflix" },
+	{ "%.nflxvideo%.net$",          "netflix",    "Netflix" },
+	{ "%.spotify%.com$",            "spotify",    "Spotify" },
+	{ "%.steampowered%.com$",       "steam",      "Steam" },
+	{ "%.steamstatic%.com$",        "steam",      "Steam" },
+	{ "%.tailscale%.com$",          "tailscale",  "Tailscale" },
+	{ "%.tailscale%.io$",           "tailscale",  "Tailscale" },
+}
+
+local NDPI_APP_LABELS = {
+	wechat     = "微信",
+	tencent    = "Tencent",
+	qq         = "QQ",
+	apple      = "Apple 服务",
+	icloud     = "Apple 服务",
+	google     = "Google",
+	youtube    = "YouTube",
+	cloudflare = "Cloudflare",
+	github     = "GitHub",
+	amazon     = "Amazon",
+	microsoft  = "Microsoft",
+	netflix    = "Netflix",
+	spotify    = "Spotify",
+	telegram   = "Telegram",
+	whatsapp   = "WhatsApp",
+	discord    = "Discord",
+	tiktok     = "TikTok",
+	twitter    = "X",
+	facebook   = "Meta",
+	instagram  = "Instagram",
+	zoom       = "Zoom",
+	steam      = "Steam",
+	xiaomi     = "小米",
+	huawei     = "华为",
+	alibaba    = "阿里",
+	baidu      = "百度",
+	bilibili   = "哔哩哔哩",
+	feishu     = "Feishu",
+	lark       = "Lark",
+	openai     = "OpenAI",
+}
+
+local function classify_destination(host, ndpi_app, proto)
+	local h = (host or ""):lower()
+	if h ~= "" then
+		-- Match exact or subdomain (prepend dot for uniform suffix matching)
+		local dotted = "." .. h
+		for _, rule in ipairs(DOMAIN_RULES) do
+			if dotted:match(rule[1]) or h:match(rule[1]) then
+				return rule[2], rule[3]
+			end
+		end
+	end
+
+	-- Fallback to nDPI detected application if present and not Unknown
+	if ndpi_app and ndpi_app ~= "" and ndpi_app:lower() ~= "unknown" then
+		local key = ndpi_app:lower():gsub("^netify%.", ""):gsub("[^a-z0-9_]", "_")
+		local label = NDPI_APP_LABELS[key]
+		if not label then
+			label = key:gsub("_", " "):gsub("^%l", string.upper)
+		end
+		return key, label
+	end
+
+	-- Fallback to root domain if host is a real hostname (not IP)
+	if h ~= "" and not h:match("^%d+%.%d+%.%d+%.%d+$") and not h:find(":") then
+		local root = h:match("([%w%-]+%.[%w%-]+)$") or h
+		return "domain:" .. root, root
+	end
+
+	-- Fallback to known non-generic protocol (e.g. WireGuard, SSH, NTP)
+	local p = (proto or ""):upper()
+	if p == "WIREGUARD" or p == "SSH" or p == "NTP" or p == "OPENVPN" or p == "BITTORRENT" then
+		return "proto:" .. p:lower(), proto
+	end
+
+	return "unknown", "未识别"
+end
+
+---------------------------------------------------------------------
+-- Encryption / Audit Alert Classifier
+---------------------------------------------------------------------
+
+local ENCRYPTED_PROTOS = {
+	["HTTP/S"] = true, ["TLS"] = true, ["SSL"] = true, ["QUIC"] = true,
+	["SSH"] = true, ["WIREGUARD"] = true, ["DOH"] = true, ["DOT"] = true,
+	["DTLS"] = true, ["IPSEC"] = true, ["OPENVPN"] = true, ["MTPROTO"] = true,
+	["IMAPS"] = true, ["SMTPS"] = true, ["POP3S"] = true, ["LDAPS"] = true,
+	["FTPS"] = true, ["STUN"] = true, ["TAILSCALE"] = true,
+}
+
+local CLEARTEXT_PROTOS = {
+	["HTTP"] = true, ["FTP"] = true, ["TELNET"] = true, ["SMTP"] = true,
+	["POP3"] = true, ["IMAP"] = true, ["LDAP"] = true, ["MQTT"] = true,
+	["RTSP"] = true, ["RTMP"] = true, ["SNMP"] = true,
+}
+
+local function classify_encryption(f)
+	local proto = (f.detected_protocol_name or ""):upper()
+	local ssl = f.ssl
+	local has_tls = false
+	if type(ssl) == "table" then
+		if (ssl.client_sni and ssl.client_sni ~= "") or
+		   (ssl.version and ssl.version ~= "" and ssl.version ~= "0x0000") or
+		   (ssl.cipher_suite and ssl.cipher_suite ~= "" and ssl.cipher_suite ~= "0x0000") or
+		   (ssl.server_ja3 and ssl.server_ja3 ~= "") then
+			has_tls = true
+		end
+	end
+
+	if has_tls or ENCRYPTED_PROTOS[proto] then
+		return true, nil
+	end
+
+	local oport = tonumber(f.other_port) or 0
+	if CLEARTEXT_PROTOS[proto] then
+		return false, "明文 " .. (f.detected_protocol_name or "HTTP")
+	end
+
+	-- Plain TCP port 80/21/23/1883 without TLS
+	if (f.ip_protocol == 6) and (oport == 80 or oport == 21 or oport == 23 or oport == 1883) then
+		return false, "明文端口 " .. tostring(oport)
+	end
+
+	-- DNS/NTP/DHCP/mDNS/ICMP are standard control protocols, don't false-alarm as "未加密风险"
+	if proto == "DNS" or proto == "MDNS" or proto == "NTP" or proto == "DHCP" or
+	   proto == "ICMP" or proto == "ICMPV6" or proto == "IGMP" or proto == "SSDP" or
+	   oport == 53 or oport == 123 or oport == 67 or oport == 68 then
+		return true, nil
+	end
+
+	-- Unknown UDP/TCP (like encrypted VPN or proprietary protocols) defaults to encrypted/neutral
+	-- unless nDPI explicitly flags cleartext/high risk
+	if type(f.risks) == "table" and (tonumber(f.risks.ndpi_risk_score) or 0) >= 80 then
+		return false, "高风险未识别流"
+	end
+
+	return true, nil
+end
+
+---------------------------------------------------------------------
+-- Device Inventory (DHCP + ARP + IPv6 Neighbors)
+---------------------------------------------------------------------
+
+local function load_devices(router_mac)
+	local by_mac = {}
+	local ip_to_mac = {}
+
+	-- 1. DHCP leases (/tmp/dhcp.leases)
+	local leases = read_file(DHCP_LEASES) or ""
+	for line in leases:gmatch("[^\n]+") do
+		local ts, mac, ip, name = line:match("^(%d+)%s+(%S+)%s+(%S+)%s+(%S+)")
+		if mac then
+			local m = mac:lower()
+			if m ~= router_mac then
+				local display = (name and name ~= "*" and name ~= "") and name or ip
+				by_mac[m] = {
+					mac = m,
+					ip = ip,
+					name = display,
+					online = true,
+					expires = tonumber(ts) or 0,
+				}
+				ip_to_mac[ip] = m
+			end
+		end
+	end
+
+	-- 2. ARP table (/proc/net/arp) for static IPv4 devices
+	local arp = read_file(ARP_FILE) or ""
+	for line in arp:gmatch("[^\n]+") do
+		local ip, _, flags, mac, _, dev = line:match("^(%S+)%s+(%S+)%s+(%S+)%s+(%S+)%s+(%S+)%s+(%S+)")
+		if ip and mac and mac ~= "00:00:00:00:00:00" and dev == LAN_IFACE and flags ~= "0x0" then
+			local m = mac:lower()
+			if m ~= router_mac then
+				ip_to_mac[ip] = m
+				if not by_mac[m] then
+					by_mac[m] = {
+						mac = m,
+						ip = ip,
+						name = ip,
+						online = true,
+						expires = 0,
+					}
+				end
+			end
+		end
+	end
+
+	return by_mac, ip_to_mac
+end
+
+---------------------------------------------------------------------
+-- Conntrack summary (accurate connection counts + optional byte stats)
+---------------------------------------------------------------------
+
+local function read_conntrack_summary()
+	local ct = { total = 0, tcp = 0, udp = 0, by_tuple = {} }
+	local f = io.open(CONNTRACK_FILE, "r")
+	if not f then
+		local cnt = read_file("/proc/sys/net/netfilter/nf_conntrack_count")
+		ct.total = tonumber(trim(cnt)) or 0
+		return ct
+	end
+
+	local count = 0
+	for line in f:lines() do
+		count = count + 1
+		local proto = line:match("^ipv[46]%s+%d+%s+(%S+)")
+		if proto == "tcp" then
+			ct.tcp = ct.tcp + 1
+		elseif proto == "udp" then
+			ct.udp = ct.udp + 1
+		end
+		-- Extract tuple & byte counters if nf_conntrack_acct=1
+		-- First src/dst/sport/dport/bytes is original (tx), second is reply (rx)
+		local src, dst, sport, dport, tx_b = line:match("src=(%S+)%s+dst=(%S+)%s+sport=(%d+)%s+dport=(%d+)%s+packets=%d+%s+bytes=(%d+)")
+		if src and tx_b then
+			local _, rx_b = line:match("bytes=%d+.-src=%S+%s+dst=%S+%s+sport=%d+%s+dport=%d+%s+packets=(%d+)%s+bytes=(%d+)")
+			local key = src .. ":" .. sport .. ">" .. dst .. ":" .. dport
+			ct.by_tuple[key] = {
+				tx = tonumber(tx_b) or 0,
+				rx = tonumber(rx_b) or 0,
+			}
+		end
+	end
+	f:close()
+	ct.total = count
+	return ct
+end
+
+---------------------------------------------------------------------
+-- Main Daemon State
+---------------------------------------------------------------------
+
+local router_mac = get_lan_mac()
+local flows = {}          -- digest -> flow record
+local dns_hints = {}      -- mac -> { { host=..., ts=... }, ... }
+local today = {
+	date = today_str(os.time()),
+	tx = 0,
+	rx = 0,
+}
+local netifyd_connected = false
+local netifyd_version = ""
+local last_checkpoint = 0
+local flow_count = 0
+
+local function load_today_checkpoint()
+	local path = get_storage_dir() .. "/today.json"
+	local raw = read_file(path)
+	if not raw then return end
+	local parsed = json.parse(raw)
+	if type(parsed) == "table" and parsed.date == today.date then
+		today.tx = tonumber(parsed.tx) or 0
+		today.rx = tonumber(parsed.rx) or 0
+	end
+end
+
+local function save_today_checkpoint(now)
+	local dir = get_storage_dir()
+	mkdir_p(dir)
+	write_atomic(dir .. "/today.json", dir .. "/today.json.tmp", json.stringify(today))
+	last_checkpoint = now
+end
+
+local function check_midnight_rollover(now)
+	local d = today_str(now)
+	if d ~= today.date then
+		today.date = d
+		today.tx = 0
+		today.rx = 0
+		save_today_checkpoint(now)
+	end
+end
+
+local function prune_flows(now)
+	local removed = 0
+	local list = {}
+	for digest, rec in pairs(flows) do
+		if (now - rec.last_seen) > FLOW_TTL_SEC then
+			flows[digest] = nil
+			removed = removed + 1
+		else
+			list[#list + 1] = { digest = digest, last_seen = rec.last_seen }
+		end
+	end
+	if #list > MAX_FLOWS then
+		table.sort(list, function(a, b) return a.last_seen < b.last_seen end)
+		local excess = #list - MAX_FLOWS
+		for i = 1, excess do
+			flows[list[i].digest] = nil
+			removed = removed + 1
+		end
+	end
+	flow_count = #list - math.max(0, #list - MAX_FLOWS)
+	return removed
+end
+
+local function record_dns_hint(mac, host, now)
+	if not mac or mac == "" or not host or host == "" then return end
+	local list = dns_hints[mac]
+	if not list then
+		list = {}
+		dns_hints[mac] = list
+	end
+	list[#list + 1] = { host = host, ts = now }
+	if #list > 32 then
+		table.remove(list, 1)
+	end
+end
+
+local function handle_event(line, now)
+	local ev = json.parse(line)
+	if type(ev) ~= "table" then return end
+
+	local ev_type = ev.type
+	if ev_type == "stats" then
+		return
+	end
+
+	local f = ev.flow
+	if type(f) ~= "table" then return end
+	local digest = f.digest
+	if not digest or digest == "" then return end
+
+	if ev_type == "flow_purge" then
+		flows[digest] = nil
+		return
+	end
+
+	if ev_type == "flow" then
+		-- Ignore non-internal (WAN) flows if netifyd ever emits them
+		if ev.internal == false then return end
+
+		local lmac = (f.local_mac or ""):lower()
+		local omac = (f.other_mac or ""):lower()
+		local lip  = f.local_ip or ""
+		local oip  = f.other_ip or ""
+		local lport = tonumber(f.local_port) or 0
+		local oport = tonumber(f.other_port) or 0
+
+		-- Router-local DNS query (local_ip = router, other_type = "local", local_port = 53):
+		-- Learn DNS hint for the LAN client (other_mac) and skip creating a router client row.
+		if f.other_type == "local" and (lport == 53 or lmac == router_mac) then
+			if f.host_server_name and omac ~= "" and omac ~= router_mac then
+				record_dns_hint(omac, f.host_server_name, now)
+			end
+			return
+		end
+
+		-- Skip router's own MAC as client and skip pure multicast/broadcast noise
+		if lmac == router_mac and router_mac ~= "" then return end
+		if is_local_or_multicast_ip(oip) then return end
+		-- Skip pure LAN-to-LAN traffic (e.g. Mac SSHing to router)
+		if f.other_type == "local" and is_lan_ip(oip) then return end
+
+		local sni = (type(f.ssl) == "table" and f.ssl.client_sni) or nil
+		local host = f.host_server_name or sni or ""
+		if host == "" then
+			host = oip
+		end
+
+		local app_key, app_label = classify_destination(host, f.detected_application_name, f.detected_protocol_name)
+		local encrypted, risk_reason = classify_encryption(f)
+
+		local rec = flows[digest]
+		if not rec then
+			rec = {
+				digest      = digest,
+				mac         = lmac,
+				local_ip    = lip,
+				local_port  = lport,
+				other_ip    = oip,
+				other_port  = oport,
+				ip_protocol = tonumber(f.ip_protocol) or 0,
+				ip_version  = tonumber(f.ip_version) or 4,
+				host        = host,
+				sni         = sni or "",
+				app_key     = app_key,
+				app_label   = app_label,
+				ndpi_app    = f.detected_application_name or "Unknown",
+				proto       = f.detected_protocol_name or "Unknown",
+				encrypted   = encrypted,
+				risk_reason = risk_reason,
+				risk_score  = (type(f.risks) == "table" and tonumber(f.risks.ndpi_risk_score)) or 0,
+				tx_bytes    = 0,
+				rx_bytes    = 0,
+				tick_tx     = 0,
+				tick_rx     = 0,
+				tx_rate     = 0,
+				rx_rate     = 0,
+				ct_tx       = 0,
+				ct_rx       = 0,
+				first_seen  = now,
+				last_seen   = now,
+			}
+			flows[digest] = rec
+		else
+			-- Update enrichment fields if netifyd refined DPI detection
+			if host ~= "" and host ~= oip then
+				rec.host = host
+			end
+			if sni and sni ~= "" then rec.sni = sni end
+			if app_key ~= "unknown" then
+				rec.app_key = app_key
+				rec.app_label = app_label
+			end
+			if f.detected_application_name and f.detected_application_name ~= "Unknown" then
+				rec.ndpi_app = f.detected_application_name
+			end
+			if f.detected_protocol_name and f.detected_protocol_name ~= "Unknown" then
+				rec.proto = f.detected_protocol_name
+			end
+			rec.encrypted, rec.risk_reason = classify_encryption(f)
+			rec.last_seen = now
+		end
+
+	elseif ev_type == "flow_stats" then
+		local rec = flows[digest]
+		if not rec then return end
+		-- In netifyd 4.x flow_stats, local_bytes & other_bytes are interval deltas
+		local d_tx = tonumber(f.local_bytes) or 0
+		local d_rx = tonumber(f.other_bytes) or 0
+		if d_tx > 0 then
+			rec.tx_bytes = rec.tx_bytes + d_tx
+			rec.tick_tx  = rec.tick_tx + d_tx
+			today.tx     = today.tx + d_tx
+		end
+		if d_rx > 0 then
+			rec.rx_bytes = rec.rx_bytes + d_rx
+			rec.tick_rx  = rec.tick_rx + d_rx
+			today.rx     = today.rx + d_rx
+		end
+		rec.last_seen = now
+	end
+end
+
+---------------------------------------------------------------------
+-- Build & Publish Aggregated Snapshot (state.json)
+---------------------------------------------------------------------
+
+local function build_and_publish(now)
+	check_midnight_rollover(now)
+	prune_flows(now)
+
+	local known_devs, ip_to_mac = load_devices(router_mac)
+	local ct = read_conntrack_summary()
+
+	local device_map = {}
+	local dest_map = {}
+	local unencrypted_map = {}
+	local conn_list = {}
+
+	-- Seed device_map with known DHCP/ARP devices so idle devices are visible if desired
+	for mac, dev in pairs(known_devs) do
+		device_map[mac] = {
+			mac        = mac,
+			ip         = dev.ip,
+			name       = dev.name,
+			tx_rate    = 0,
+			rx_rate    = 0,
+			tx_bytes   = 0,
+			rx_bytes   = 0,
+			flow_count = 0,
+			dests      = {},
+		}
+	end
+
+	local total_tx_rate = 0
+	local total_rx_rate = 0
+	local active_flows = 0
+
+	for _, rec in pairs(flows) do
+		-- Supplement with conntrack byte delta if nf_conntrack_acct=1 provides larger counts
+		local tuple_key = rec.local_ip .. ":" .. rec.local_port .. ">" .. rec.other_ip .. ":" .. rec.other_port
+		local ctb = ct.by_tuple[tuple_key]
+		if ctb then
+			local ct_dtx = math.max(0, ctb.tx - rec.ct_tx)
+			local ct_drx = math.max(0, ctb.rx - rec.ct_rx)
+			if rec.ct_tx > 0 or rec.ct_rx > 0 then
+				if ct_dtx > rec.tick_tx then
+					local extra = ct_dtx - rec.tick_tx
+					rec.tx_bytes = rec.tx_bytes + extra
+					rec.tick_tx  = ct_dtx
+					today.tx     = today.tx + extra
+				end
+				if ct_drx > rec.tick_rx then
+					local extra = ct_drx - rec.tick_rx
+					rec.rx_bytes = rec.rx_bytes + extra
+					rec.tick_rx  = ct_drx
+					today.rx     = today.rx + extra
+				end
+			end
+			rec.ct_tx = ctb.tx
+			rec.ct_rx = ctb.rx
+		end
+
+		-- Smooth rate calculation (B/s)
+		local inst_tx = rec.tick_tx / TICK_SEC
+		local inst_rx = rec.tick_rx / TICK_SEC
+		rec.tx_rate = (inst_tx > 0) and inst_tx or (rec.tx_rate * 0.35)
+		rec.rx_rate = (inst_rx > 0) and inst_rx or (rec.rx_rate * 0.35)
+		if rec.tx_rate < 1 then rec.tx_rate = 0 end
+		if rec.rx_rate < 1 then rec.rx_rate = 0 end
+		rec.tick_tx = 0
+		rec.tick_rx = 0
+
+		-- Resolve device MAC
+		local mac = rec.mac
+		if (not mac or mac == "") and rec.local_ip then
+			mac = ip_to_mac[rec.local_ip] or rec.local_ip
+		end
+		if mac == "" then mac = "unknown" end
+
+		local dm = device_map[mac]
+		if not dm then
+			local kd = known_devs[mac]
+			dm = {
+				mac        = mac,
+				ip         = (kd and kd.ip) or rec.local_ip,
+				name       = (kd and kd.name) or rec.local_ip,
+				tx_rate    = 0,
+				rx_rate    = 0,
+				tx_bytes   = 0,
+				rx_bytes   = 0,
+				flow_count = 0,
+				dests      = {},
+			}
+			device_map[mac] = dm
+		end
+
+		dm.tx_rate    = dm.tx_rate + rec.tx_rate
+		dm.rx_rate    = dm.rx_rate + rec.rx_rate
+		dm.tx_bytes   = dm.tx_bytes + rec.tx_bytes
+		dm.rx_bytes   = dm.rx_bytes + rec.rx_bytes
+		dm.flow_count = dm.flow_count + 1
+		dm.dests[rec.app_key] = true
+
+		-- Aggregate destination
+		local dst = dest_map[rec.app_key]
+		if not dst then
+			dst = {
+				key          = rec.app_key,
+				name         = rec.app_label,
+				tx_rate      = 0,
+				rx_rate      = 0,
+				tx_bytes     = 0,
+				rx_bytes     = 0,
+				flow_count   = 0,
+				unencrypted  = false,
+				risk_reason  = nil,
+				_devices     = {},
+				_hosts       = {},
+			}
+			dest_map[rec.app_key] = dst
+		end
+
+		dst.tx_rate    = dst.tx_rate + rec.tx_rate
+		dst.rx_rate    = dst.rx_rate + rec.rx_rate
+		dst.tx_bytes   = dst.tx_bytes + rec.tx_bytes
+		dst.rx_bytes   = dst.rx_bytes + rec.rx_bytes
+		dst.flow_count = dst.flow_count + 1
+		dst._devices[mac] = true
+		if rec.host ~= "" then dst._hosts[rec.host] = true end
+
+		if not rec.encrypted then
+			dst.unencrypted = true
+			dst.risk_reason = rec.risk_reason or "未加密"
+			unencrypted_map[rec.app_key] = {
+				key    = rec.app_key,
+				name   = rec.app_label,
+				host   = rec.host,
+				reason = rec.risk_reason or "未加密",
+				device = dm.name,
+			}
+		end
+
+		total_tx_rate = total_tx_rate + rec.tx_rate
+		total_rx_rate = total_rx_rate + rec.rx_rate
+		active_flows  = active_flows + 1
+
+		conn_list[#conn_list + 1] = {
+			digest      = rec.digest,
+			device_mac  = mac,
+			device_name = dm.name,
+			device_ip   = dm.ip,
+			host        = rec.host,
+			sni         = rec.sni,
+			other_ip    = rec.other_ip,
+			other_port  = rec.other_port,
+			app_key     = rec.app_key,
+			app_name    = rec.app_label,
+			proto       = rec.proto,
+			encrypted   = rec.encrypted,
+			risk_reason = rec.risk_reason,
+			tx_rate     = math.floor(rec.tx_rate + 0.5),
+			rx_rate     = math.floor(rec.rx_rate + 0.5),
+			tx_bytes    = rec.tx_bytes,
+			rx_bytes    = rec.rx_bytes,
+			last_seen   = rec.last_seen,
+		}
+	end
+
+	-- Finalize device list (keep devices with flows OR known DHCP devices)
+	local devices = {}
+	local active_device_count = 0
+	for _, dm in pairs(device_map) do
+		local dest_keys = {}
+		for k in pairs(dm.dests) do dest_keys[#dest_keys + 1] = k end
+		local is_active = (dm.tx_rate + dm.rx_rate) > 0
+		if is_active then active_device_count = active_device_count + 1 end
+		devices[#devices + 1] = {
+			mac        = dm.mac,
+			ip         = dm.ip,
+			name       = dm.name,
+			tx_rate    = math.floor(dm.tx_rate + 0.5),
+			rx_rate    = math.floor(dm.rx_rate + 0.5),
+			tx_bytes   = dm.tx_bytes,
+			rx_bytes   = dm.rx_bytes,
+			flow_count = dm.flow_count,
+			active     = is_active,
+			dest_keys  = dest_keys,
+		}
+	end
+	table.sort(devices, function(a, b)
+		local ra, rb = a.tx_rate + a.rx_rate, b.tx_rate + b.rx_rate
+		if ra ~= rb then return ra > rb end
+		if a.flow_count ~= b.flow_count then return a.flow_count > b.flow_count end
+		return (a.name or "") < (b.name or "")
+	end)
+
+	-- Finalize destination list
+	local destinations = {}
+	local active_dest_count = 0
+	for _, dst in pairs(dest_map) do
+		local dev_arr = {}
+		for m in pairs(dst._devices) do dev_arr[#dev_arr + 1] = m end
+		local host_arr = {}
+		for h in pairs(dst._hosts) do
+			if #host_arr < 8 then host_arr[#host_arr + 1] = h end
+		end
+		local is_active = (dst.tx_rate + dst.rx_rate) > 0
+		if is_active then active_dest_count = active_dest_count + 1 end
+		destinations[#destinations + 1] = {
+			key          = dst.key,
+			name         = dst.name,
+			tx_rate      = math.floor(dst.tx_rate + 0.5),
+			rx_rate      = math.floor(dst.rx_rate + 0.5),
+			tx_bytes     = dst.tx_bytes,
+			rx_bytes     = dst.rx_bytes,
+			flow_count   = dst.flow_count,
+			device_count = #dev_arr,
+			device_macs  = dev_arr,
+			hosts        = host_arr,
+			unencrypted  = dst.unencrypted,
+			risk_reason  = dst.risk_reason,
+			active       = is_active,
+		}
+	end
+	table.sort(destinations, function(a, b)
+		if a.unencrypted ~= b.unencrypted then return a.unencrypted end
+		local ra, rb = a.tx_rate + a.rx_rate, b.tx_rate + b.rx_rate
+		if ra ~= rb then return ra > rb end
+		if a.flow_count ~= b.flow_count then return a.flow_count > b.flow_count end
+		return (a.name or "") < (b.name or "")
+	end)
+
+	-- Finalize unencrypted alerts
+	local alerts = {}
+	for _, u in pairs(unencrypted_map) do alerts[#alerts + 1] = u end
+	table.sort(alerts, function(a, b) return (a.name or "") < (b.name or "") end)
+
+	-- Sort connections: unencrypted first, then active rate, then total bytes
+	table.sort(conn_list, function(a, b)
+		if a.encrypted ~= b.encrypted then return not a.encrypted end
+		local ra, rb = a.tx_rate + a.rx_rate, b.tx_rate + b.rx_rate
+		if ra ~= rb then return ra > rb end
+		local ba, bb = a.tx_bytes + a.rx_bytes, b.tx_bytes + b.rx_bytes
+		if ba ~= bb then return ba > bb end
+		return a.last_seen > b.last_seen
+	end)
+	-- Cap JSON payload at 300 rows
+	while #conn_list > 300 do
+		conn_list[#conn_list] = nil
+	end
+
+	local snapshot = {
+		version      = VERSION,
+		timestamp    = now,
+		status       = netifyd_connected and "ok" or "connecting",
+		netifyd_connected = netifyd_connected,
+		summary = {
+			tx_rate             = math.floor(total_tx_rate + 0.5),
+			rx_rate             = math.floor(total_rx_rate + 0.5),
+			today_tx            = today.tx,
+			today_rx            = today.rx,
+			today_date          = today.date,
+			device_count        = #devices,
+			active_device_count = active_device_count,
+			dest_count          = #destinations,
+			active_dest_count   = active_dest_count,
+			flow_count          = active_flows,
+			conntrack_total     = ct.total,
+			conntrack_tcp       = ct.tcp,
+			conntrack_udp       = ct.udp,
+		},
+		alerts       = alerts,
+		devices      = devices,
+		destinations = destinations,
+		connections  = conn_list,
+	}
+
+	write_atomic(STATE_FILE, STATE_TMP, json.stringify(snapshot))
+
+	if (now - last_checkpoint) >= CHECKPOINT_INTERVAL then
+		save_today_checkpoint(now)
+	end
+	collectgarbage("step", 100)
+end
+
+---------------------------------------------------------------------
+-- Socket Reader & Main Event Loop
+---------------------------------------------------------------------
+
+local function connect_netifyd()
+	local sock = nixio.socket("unix", "stream")
+	if not sock then return nil end
+	local ok = sock:connect(NETIFYD_SOCK)
+	if not ok then
+		sock:close()
+		return nil
+	end
+	sock:setblocking(false)
+	return sock
+end
+
+local function main()
+	mkdir_p(STATE_DIR)
+	load_today_checkpoint()
+
+	local sock = nil
+	local buf = ""
+	local last_tick = os.time()
+	local last_reconnect = 0
+
+	-- Publish initial state immediately so UI never waits
+	build_and_publish(last_tick)
+
+	while true do
+		local now = os.time()
+
+		if not sock then
+			netifyd_connected = false
+			if (now - last_reconnect) >= 2 then
+				sock = connect_netifyd()
+				last_reconnect = now
+				if sock then
+					netifyd_connected = true
+					buf = ""
+				end
+			end
+		end
+
+		if sock then
+			local fds = { { fd = sock, events = nixio.poll_flags("in", "err", "hup") } }
+			local ready = nixio.poll(fds, 500)
+			if ready and ready > 0 then
+				local revents = fds[1].revents
+				local data, err = sock:recv(32768)
+				if data and #data > 0 then
+					buf = buf .. data
+					-- Process complete lines
+					while true do
+						local nl = buf:find("\n", 1, true)
+						if not nl then break end
+						local line = buf:sub(1, nl - 1):gsub("\r$", "")
+						buf = buf:sub(nl + 1)
+						if #line > 2 then
+							pcall(handle_event, line, os.time())
+						end
+					end
+					-- Guard against malformed endless buffer
+					if #buf > 262144 then buf = "" end
+				elseif data == "" or (err and err ~= nixio.const.EAGAIN and err ~= nixio.const.EWOULDBLOCK) then
+					sock:close()
+					sock = nil
+					netifyd_connected = false
+				end
+			end
+		else
+			nixio.nanosleep(0, 500000000) -- 500ms
+		end
+
+		now = os.time()
+		if (now - last_tick) >= TICK_SEC then
+			pcall(build_and_publish, now)
+			last_tick = now
+		end
+	end
+end
+
+-- Allow unit-test mode: `netauditd --replay <ndjson-file>`
+if arg[1] == "--replay" and arg[2] then
+	mkdir_p(STATE_DIR)
+	netifyd_connected = true
+	local now = os.time()
+	local f = assert(io.open(arg[2], "r"))
+	for line in f:lines() do
+		line = line:gsub("\r$", "")
+		if #line > 2 then
+			handle_event(line, now)
+		end
+	end
+	f:close()
+	build_and_publish(now)
+	os.exit(0)
+end
+
+main()

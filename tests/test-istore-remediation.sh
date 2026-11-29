@@ -73,12 +73,15 @@ require_file "$ttyd_rebind"
 require_match "$feed_defaults" '/usr/libexec/re-ss-01-normalize-apk-feeds'
 require_text "$service_defaults" "uci -q set sqm.@queue[0].interface='wan'"
 require_text "$service_defaults" "uci -q set sqm.@queue[0].enabled='0'"
-require_match "$service_defaults" 'for service .*samba4|/etc/init\.d/samba4 disable'
+require_match "$service_defaults" 'for service .*wsdd2|/etc/init\.d/wsdd2 disable'
 require_match "$ttyd_rebind" 'INTERFACE.*lan|\[.*lan.*\]'
 require_match "$ttyd_rebind" 'ttyd_init.*restart|/etc/init\.d/ttyd.*restart'
-require_text "$config" 'CONFIG_PACKAGE_luci-app-samba4=y'
-require_text "$config" 'CONFIG_PACKAGE_samba4-server=y'
+require_text "$config" '# CONFIG_PACKAGE_luci-app-samba4 is not set'
+require_text "$config" '# CONFIG_PACKAGE_samba4-server is not set'
+require_text "$config" '# CONFIG_PACKAGE_wsdd2 is not set'
 require_text "$config" 'CONFIG_PACKAGE_block-mount=y'
+require_text "$config" 'CONFIG_PACKAGE_netifyd=y'
+require_text "$config" 'CONFIG_PACKAGE_luci-app-netaudit=y'
 for variant_config in "$repo_root/configs/re-ss-01-argon.config" "$repo_root/configs/re-ss-01-istore.config"; do
   if grep -Fqx 'CONFIG_PACKAGE_luci-app-dockerman=y' "$variant_config"; then
     echo "Docker/Dockerman must not be included in the next firmware configs: ${variant_config#"$repo_root/"}" >&2
@@ -92,7 +95,7 @@ require_match "$workflow" 'bash \.github/scripts/harden-quickstart-status-ui\.sh
 require_match "$workflow" 'bash \.github/scripts/harden-quickstart-no-docker\.sh openwrt/feeds/nas_luci/luci/luci-app-quickstart/luasrc/view/quickstart/main\.htm'
 require_match "$workflow" 'bash \.github/scripts/harden-channel-analysis\.sh openwrt/feeds/luci/modules/luci-mod-status/htdocs/luci-static/resources/view/status/channel_analysis\.js'
 require_match "$workflow" 'CONFIG_PACKAGE_\$\{package\}=y'
-require_match "$workflow" 'bash \.github/scripts/verify-samba4-acl\.sh openwrt/feeds/luci/applications/luci-app-samba4'
+require_match "$workflow" 'cp -a luci-app-netaudit openwrt/package/luci-app-netaudit'
 require_text "$repo_root/versions/istore.version" '0.1.0-rc.5'
 
 require_match "$temperature_controller" 're_ss_01_cpu_temperature'
@@ -107,11 +110,17 @@ if grep -Fxq 'luci-app-dockerman' <<< "$packages"; then
   echo "Docker/Dockerman must not be a required package" >&2
   exit 1
 fi
-for package in luci-app-samba4 samba4-server block-mount; do
+for package in block-mount netifyd luci-app-netaudit; do
   grep -Fxq "$package" <<< "$packages" || {
     echo "iStore package policy is missing: $package" >&2
     exit 1
   }
+done
+for forbidden_pkg in luci-app-samba4 samba4-server wsdd2; do
+  if grep -Fxq "$forbidden_pkg" <<< "$packages"; then
+    echo "Removed Samba/WSDD2 package must not be required: $forbidden_pkg" >&2
+    exit 1
+  fi
 done
 
 temporary="$(mktemp -d)"

@@ -1,0 +1,6 @@
+config netaudit 'config'
+	option enabled '1'
+	option poll_interval '3'
+	option monitor_interface 'br-lan'
+	option show_unencrypted_alert '1'
+	option max_detail_rows '100'

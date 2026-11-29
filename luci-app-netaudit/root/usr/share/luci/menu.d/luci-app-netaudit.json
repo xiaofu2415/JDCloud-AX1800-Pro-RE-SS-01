@@ -1,0 +1,13 @@
+{
+	"admin/status/netaudit": {
+		"title": "网络审计",
+		"order": 35,
+		"action": {
+			"type": "view",
+			"path": "netaudit/dashboard"
+		},
+		"depends": {
+			"acl": [ "luci-app-netaudit" ]
+		}
+	}
+}

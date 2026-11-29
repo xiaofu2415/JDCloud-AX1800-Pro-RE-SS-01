@@ -201,11 +201,11 @@ jobs:
             bash .github/scripts/harden-quickstart-status-ui.sh openwrt/feeds/nas_luci/luci/luci-app-quickstart
           fi
 
-      - name: Verify Samba4 LuCI ACL
+      - name: Install luci-app-netaudit package
+        if: ${{ steps.variant.outputs.variant == 'istore' }}
         run: |
-          if [[ "${{ steps.variant.outputs.variant }}" == "istore" ]]; then
-            bash .github/scripts/verify-samba4-acl.sh openwrt/feeds/luci/applications/luci-app-samba4
-          fi
+          rm -rf openwrt/package/luci-app-netaudit
+          cp -a luci-app-netaudit openwrt/package/luci-app-netaudit
 
       - name: Install RE-SS-01 defaults
         run: cp -a files/. openwrt/files/
@@ -238,9 +238,9 @@ jobs:
               exit 1
             }
           done <<< "$packages"
-          for package in luci-app-dockerman dockerd docker containerd runc; do
+          for package in luci-app-dockerman dockerd docker containerd runc luci-app-samba4 samba4-server wsdd2; do
             if grep -qx "CONFIG_PACKAGE_${package}=y" .config; then
-              echo "Docker package must not be present in the baseline: ${package}" >&2
+              echo "Forbidden package must not be present in the baseline: ${package}" >&2
               exit 1
             fi
           done

@@ -1,0 +1,179 @@
+#!/usr/bin/env lua
+-- rpcd plugin: netaudit
+-- Exposes ubus methods: status, flows, control
+-- Fast, safe, zero stderr leakage.
+
+local json = require "luci.jsonc"
+local fs   = require "nixio.fs"
+
+local STATE_FILE = "/var/run/netaudit/state.json"
+local VERSION    = "0.1.0"
+
+local function cmd_ok(cmd)
+	local rc = os.execute(cmd .. " >/dev/null 2>&1")
+	return rc == 0 or rc == true
+end
+
+local function read_cmd_line(cmd)
+	local p = io.popen(cmd .. " 2>/dev/null")
+	if not p then return "" end
+	local out = p:read("*l") or ""
+	p:close()
+	return out
+end
+
+local function load_state()
+	local raw = fs.readfile(STATE_FILE)
+	if raw and #raw > 2 then
+		local parsed = json.parse(raw)
+		if type(parsed) == "table" then
+			return parsed
+		end
+	end
+	return {
+		version = VERSION,
+		timestamp = os.time(),
+		status = "stopped",
+		netifyd_connected = false,
+		summary = {
+			tx_rate = 0, rx_rate = 0,
+			today_tx = 0, today_rx = 0,
+			device_count = 0, active_device_count = 0,
+			dest_count = 0, active_dest_count = 0,
+			flow_count = 0, conntrack_total = 0,
+		},
+		alerts = {},
+		devices = {},
+		destinations = {},
+		connections = {},
+	}
+end
+
+local function service_meta()
+	local netauditd_up = cmd_ok("pgrep -f '/usr/sbin/netauditd'")
+	local netifyd_up   = cmd_ok("pgrep -x netifyd")
+	local ver = read_cmd_line("netifyd -V | head -n1"):match("([%d%.]+)") or ""
+	return {
+		ui_version        = VERSION,
+		daemon_version    = VERSION,
+		netauditd_running = netauditd_up,
+		netifyd_running   = netifyd_up,
+		netifyd_version   = ver,
+	}
+end
+
+local methods = {
+	status = {
+		call = function()
+			local state = load_state()
+			state.service = service_meta()
+			if not state.service.netauditd_running then
+				state.status = "stopped"
+			elseif not state.service.netifyd_running then
+				state.status = "netifyd_stopped"
+			elseif (os.time() - (tonumber(state.timestamp) or 0)) > 15 then
+				state.status = "stale"
+			end
+			return state
+		end
+	},
+	flows = {
+		args = {
+			device = "string",
+			app = "string",
+			unencrypted_only = true,
+			query = "string",
+		},
+		call = function(args)
+			local state = load_state()
+			local out = {}
+			local dev_q = (args.device or ""):lower()
+			local app_q = (args.app or ""):lower()
+			local q     = (args.query or ""):lower()
+			local ue_only = args.unencrypted_only == true
+
+			for _, c in ipairs(state.connections or {}) do
+				local ok = true
+				if dev_q ~= "" then
+					local dm = (c.device_mac or ""):lower()
+					local dn = (c.device_name or ""):lower()
+					local di = (c.device_ip or ""):lower()
+					if dm ~= dev_q and di ~= dev_q and not dn:find(dev_q, 1, true) then
+						ok = false
+					end
+				end
+				if ok and app_q ~= "" then
+					if (c.app_key or ""):lower() ~= app_q and (c.app_name or ""):lower() ~= app_q then
+						ok = false
+					end
+				end
+				if ok and ue_only and c.encrypted then
+					ok = false
+				end
+				if ok and q ~= "" then
+					local hay = table.concat({
+						c.device_name or "", c.device_ip or "",
+						c.host or "", c.sni or "", c.other_ip or "",
+						c.app_name or "", c.proto or ""
+					}, " "):lower()
+					if not hay:find(q, 1, true) then
+						ok = false
+					end
+				end
+				if ok then
+					out[#out + 1] = c
+				end
+			end
+
+			return {
+				total = #out,
+				connections = out,
+				timestamp = state.timestamp,
+			}
+		end
+	},
+	control = {
+		args = { action = "string" },
+		call = function(args)
+			local act = args.action or ""
+			if act == "start" then
+				cmd_ok("uci -q set netaudit.config.enabled='1' && uci -q commit netaudit")
+				cmd_ok("[ -x /etc/init.d/netifyd ] && /etc/init.d/netifyd start")
+				cmd_ok("[ -x /etc/init.d/netauditd ] && /etc/init.d/netauditd start")
+				return { ok = true, action = act, service = service_meta() }
+			elseif act == "stop" then
+				cmd_ok("uci -q set netaudit.config.enabled='0' && uci -q commit netaudit")
+				cmd_ok("[ -x /etc/init.d/netauditd ] && /etc/init.d/netauditd stop")
+				return { ok = true, action = act, service = service_meta() }
+			elseif act == "restart" then
+				cmd_ok("[ -x /etc/init.d/netifyd ] && /etc/init.d/netifyd restart")
+				cmd_ok("[ -x /etc/init.d/netauditd ] && /etc/init.d/netauditd restart")
+				return { ok = true, action = act, service = service_meta() }
+			else
+				return { ok = false, error = "invalid action" }
+			end
+		end
+	}
+}
+
+if arg[1] == "list" then
+	local rv = {}
+	for name, m in pairs(methods) do
+		rv[name] = m.args or {}
+	end
+	print(json.stringify(rv))
+elseif arg[1] == "call" then
+	local method = arg[2]
+	local def = methods[method]
+	if def then
+		local input = json.parse(io.read("*a") or "") or {}
+		local ok, result = pcall(def.call, input)
+		if ok then
+			print(json.stringify(result))
+		else
+			print(json.stringify({ error = tostring(result) }))
+		end
+	else
+		print(json.stringify({ error = "method not found" }))
+	end
+end

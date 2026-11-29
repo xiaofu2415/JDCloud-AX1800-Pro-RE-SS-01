@@ -1,0 +1,17 @@
+{
+	"luci-app-netaudit": {
+		"description": "Grant access to Network Audit Dashboard",
+		"read": {
+			"ubus": {
+				"netaudit": [ "status", "flows" ]
+			},
+			"uci": [ "netaudit" ]
+		},
+		"write": {
+			"ubus": {
+				"netaudit": [ "control" ]
+			},
+			"uci": [ "netaudit" ]
+		}
+	}
+}

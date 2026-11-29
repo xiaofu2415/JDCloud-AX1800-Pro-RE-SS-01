@@ -1,0 +1,21 @@
+#!/bin/sh
+
+# Configure netifyd for local-only LAN monitoring (no WAN interface, no cloud sink).
+if uci -q get netifyd.@netifyd[0] >/dev/null 2>&1; then
+	uci -q set netifyd.@netifyd[0].enabled='1'
+	uci -q set netifyd.@netifyd[0].autoconfig='0'
+	uci -q delete netifyd.@netifyd[0].internal_if
+	uci -q add_list netifyd.@netifyd[0].internal_if='br-lan'
+	uci -q delete netifyd.@netifyd[0].external_if
+	uci -q commit netifyd
+fi
+
+if [ -x /etc/init.d/netifyd ]; then
+	/etc/init.d/netifyd enable
+fi
+
+if [ -x /etc/init.d/netauditd ]; then
+	/etc/init.d/netauditd enable
+fi
+
+exit 0

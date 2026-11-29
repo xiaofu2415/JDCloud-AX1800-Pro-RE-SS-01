@@ -21,6 +21,8 @@ bash "$repo_root/tests/test-tailscale-autostart.sh"
 
 bash "$repo_root/tests/test-firmware-release.sh"
 
+bash "$repo_root/tests/test-netaudit.sh"
+
 python3 "$repo_root/tests/test-dualstack-policy.py"
 
 ruby - "$repo_root" <<'RUBY'
@@ -177,18 +179,21 @@ common_packages = %w[
 ]
 common_packages << "# CONFIG_PACKAGE_luci-app-passwall2_Basic_Core_All is not set"
 
-istore_only_packages = %w[
-  CONFIG_PACKAGE_luci-app-ttyd=y
-  CONFIG_PACKAGE_luci-app-tailscale-community=y
-  CONFIG_PACKAGE_fastnet=y
-  CONFIG_PACKAGE_luci-app-fastnet=y
-  CONFIG_PACKAGE_luci-app-store=y
-  CONFIG_PACKAGE_quickstart=y
-  CONFIG_PACKAGE_luci-app-quickstart=y
-  CONFIG_PACKAGE_xz-utils=y
-  CONFIG_PACKAGE_luci-app-samba4=y
-  CONFIG_PACKAGE_samba4-server=y
-  CONFIG_PACKAGE_block-mount=y
+istore_only_packages = [
+  "CONFIG_PACKAGE_luci-app-ttyd=y",
+  "CONFIG_PACKAGE_luci-app-tailscale-community=y",
+  "CONFIG_PACKAGE_fastnet=y",
+  "CONFIG_PACKAGE_luci-app-fastnet=y",
+  "CONFIG_PACKAGE_luci-app-store=y",
+  "CONFIG_PACKAGE_quickstart=y",
+  "CONFIG_PACKAGE_luci-app-quickstart=y",
+  "CONFIG_PACKAGE_xz-utils=y",
+  "# CONFIG_PACKAGE_luci-app-samba4 is not set",
+  "# CONFIG_PACKAGE_samba4-server is not set",
+  "# CONFIG_PACKAGE_wsdd2 is not set",
+  "CONFIG_PACKAGE_block-mount=y",
+  "CONFIG_PACKAGE_netifyd=y",
+  "CONFIG_PACKAGE_luci-app-netaudit=y",
 ]
 
 variants.each do |variant, expected|
@@ -470,7 +475,7 @@ assert_first_boot_policy() {
   executable_text="$(sed -E '/^[[:space:]]*$/d; /^[[:space:]]*#[^!]/d; s/[[:space:]]+#.*$//' "$policy_file")"
   expected_executable="$(cat <<'EOF'
 #!/bin/sh
-for service in passwall2 mosdns adguardhome sqm samba4; do
+for service in passwall2 mosdns adguardhome sqm wsdd2; do
 	[ -x "/etc/init.d/$service" ] && /etc/init.d/$service disable
 done
 uci -q set passwall2.@global[0].enabled='0'
@@ -588,9 +593,9 @@ istore_required_packages=(
   luci-app-store
   quickstart
   luci-app-quickstart
-  luci-app-samba4
-  samba4-server
   block-mount
+  netifyd
+  luci-app-netaudit
 )
 
 write_expected_required_packages() {
