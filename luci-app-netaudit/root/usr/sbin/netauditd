@@ -1,26 +1,31 @@
 #!/usr/bin/env lua
--- netauditd: Lightweight resident DPI flow aggregator for OpenWrt / LibWrt
+-- netauditd: Lightweight resident DPI flow & proxy/direct routing aggregator
 -- Subscribes to netifyd Unix socket (/var/run/netifyd/netifyd.sock),
--- correlates with DHCP leases, ARP/neighbor tables, and conntrack,
--- and atomically publishes /var/run/netaudit/state.json every 2 seconds.
+-- correlates with PassWall2/Xray access log, /proc/net/nf_conntrack,
+-- /tmp/dhcp.leases, and /proc/net/arp, then atomically publishes
+-- /var/run/netaudit/state.json every 2 seconds.
 
 local nixio = require "nixio"
 local fs    = require "nixio.fs"
 local json  = require "luci.jsonc"
 
-local VERSION       = "0.1.0"
-local NETIFYD_SOCK  = os.getenv("NETAUDIT_NETIFYD_SOCK") or "/var/run/netifyd/netifyd.sock"
-local STATE_DIR     = os.getenv("NETAUDIT_STATE_DIR") or "/var/run/netaudit"
-local STATE_FILE    = STATE_DIR .. "/state.json"
-local STATE_TMP     = STATE_DIR .. "/state.json.tmp"
-local DHCP_LEASES   = os.getenv("NETAUDIT_DHCP_LEASES") or "/tmp/dhcp.leases"
-local ARP_FILE      = os.getenv("NETAUDIT_ARP_FILE") or "/proc/net/arp"
+local VERSION        = "0.2.0"
+local NETIFYD_SOCK   = os.getenv("NETAUDIT_NETIFYD_SOCK") or "/var/run/netifyd/netifyd.sock"
+local STATE_DIR      = os.getenv("NETAUDIT_STATE_DIR") or "/var/run/netaudit"
+local STATE_FILE     = STATE_DIR .. "/state.json"
+local STATE_TMP      = STATE_DIR .. "/state.json.tmp"
+local DHCP_LEASES    = os.getenv("NETAUDIT_DHCP_LEASES") or "/tmp/dhcp.leases"
+local ARP_FILE       = os.getenv("NETAUDIT_ARP_FILE") or "/proc/net/arp"
 local CONNTRACK_FILE = os.getenv("NETAUDIT_CONNTRACK_FILE") or "/proc/net/nf_conntrack"
-local LAN_IFACE     = os.getenv("NETAUDIT_LAN_IFACE") or "br-lan"
-local TICK_SEC      = tonumber(os.getenv("NETAUDIT_TICK_SEC")) or 2
-local FLOW_TTL_SEC  = 120
-local MAX_FLOWS     = 600
-local MAX_DNS_HINTS = 256
+local XRAY_LOG_FILE  = os.getenv("NETAUDIT_XRAY_LOG") or "/tmp/etc/passwall2/acl/acl_default.log"
+local XRAY_CFG_FILE  = os.getenv("NETAUDIT_XRAY_CFG") or "/tmp/etc/passwall2/acl/acl_default.json"
+local LAN_IFACE      = os.getenv("NETAUDIT_LAN_IFACE") or "br-lan"
+local TICK_SEC       = tonumber(os.getenv("NETAUDIT_TICK_SEC")) or 2
+local FLOW_TTL_SEC   = 120
+local MAX_FLOWS      = 600
+local XRAY_ROUTE_TTL = 300
+local MAX_XRAY_ROUTES = 2000
+local PW2_FWMARK     = 1347639090 -- 0x50535732
 local CHECKPOINT_INTERVAL = 60
 
 ---------------------------------------------------------------------
@@ -53,6 +58,30 @@ local function get_lan_mac()
 	local m = read_file("/sys/class/net/" .. LAN_IFACE .. "/address")
 	if m then return trim(m):lower() end
 	return ""
+end
+
+local function get_lan_ip()
+	local p = io.popen("ip -4 -o addr show dev " .. LAN_IFACE .. " 2>/dev/null")
+	if not p then return "" end
+	local line = p:read("*l") or ""
+	p:close()
+	return line:match("inet%s+([%d%.]+)/") or ""
+end
+
+local function get_xray_redir_ports()
+	local ports = { [2001] = true }
+	local raw = read_file(XRAY_CFG_FILE)
+	if not raw then return ports end
+	local cfg = json.parse(raw)
+	if type(cfg) == "table" and type(cfg.inbounds) == "table" then
+		for _, inb in ipairs(cfg.inbounds) do
+			if inb.tag and (inb.tag:find("redir") or inb.protocol == "dokodemo-door" or inb.protocol == "tunnel") then
+				local p = tonumber(inb.port)
+				if p and p ~= 2002 then ports[p] = true end
+			end
+		end
+	end
+	return ports
 end
 
 local function today_str(now)
@@ -88,9 +117,19 @@ local function is_lan_ip(ip)
 	return false
 end
 
+local function is_fake_ip(ip)
+	if not ip or ip == "" then return false end
+	if ip:match("^198%.1[89]%.") then return true end
+	if ip:match("^fc00:") or ip:match("^fced:") then return true end
+	return false
+end
+
+local function strip_brackets(ip)
+	return (ip or ""):gsub("^%[", ""):gsub("%]$", "")
+end
+
 ---------------------------------------------------------------------
 -- Smart Domain / SNI -> Friendly App & Service Classifier
--- Prioritizes host_server_name / ssl.client_sni over nDPI guesses
 ---------------------------------------------------------------------
 
 local DOMAIN_RULES = {
@@ -241,6 +280,7 @@ local NDPI_APP_LABELS = {
 	steam      = "Steam",
 	xiaomi     = "小米",
 	huawei     = "华为",
+	honor      = "荣耀",
 	alibaba    = "阿里",
 	baidu      = "百度",
 	bilibili   = "哔哩哔哩",
@@ -252,7 +292,6 @@ local NDPI_APP_LABELS = {
 local function classify_destination(host, ndpi_app, proto)
 	local h = (host or ""):lower()
 	if h ~= "" then
-		-- Match exact or subdomain (prepend dot for uniform suffix matching)
 		local dotted = "." .. h
 		for _, rule in ipairs(DOMAIN_RULES) do
 			if dotted:match(rule[1]) or h:match(rule[1]) then
@@ -261,7 +300,6 @@ local function classify_destination(host, ndpi_app, proto)
 		end
 	end
 
-	-- Fallback to nDPI detected application if present and not Unknown
 	if ndpi_app and ndpi_app ~= "" and ndpi_app:lower() ~= "unknown" then
 		local key = ndpi_app:lower():gsub("^netify%.", ""):gsub("[^a-z0-9_]", "_")
 		local label = NDPI_APP_LABELS[key]
@@ -271,13 +309,11 @@ local function classify_destination(host, ndpi_app, proto)
 		return key, label
 	end
 
-	-- Fallback to root domain if host is a real hostname (not IP)
 	if h ~= "" and not h:match("^%d+%.%d+%.%d+%.%d+$") and not h:find(":") then
 		local root = h:match("([%w%-]+%.[%w%-]+)$") or h
 		return "domain:" .. root, root
 	end
 
-	-- Fallback to known non-generic protocol (e.g. WireGuard, SSH, NTP)
 	local p = (proto or ""):upper()
 	if p == "WIREGUARD" or p == "SSH" or p == "NTP" or p == "OPENVPN" or p == "BITTORRENT" then
 		return "proto:" .. p:lower(), proto
@@ -326,20 +362,16 @@ local function classify_encryption(f)
 		return false, "明文 " .. (f.detected_protocol_name or "HTTP")
 	end
 
-	-- Plain TCP port 80/21/23/1883 without TLS
 	if (f.ip_protocol == 6) and (oport == 80 or oport == 21 or oport == 23 or oport == 1883) then
 		return false, "明文端口 " .. tostring(oport)
 	end
 
-	-- DNS/NTP/DHCP/mDNS/ICMP are standard control protocols, don't false-alarm as "未加密风险"
 	if proto == "DNS" or proto == "MDNS" or proto == "NTP" or proto == "DHCP" or
 	   proto == "ICMP" or proto == "ICMPV6" or proto == "IGMP" or proto == "SSDP" or
 	   oport == 53 or oport == 123 or oport == 67 or oport == 68 then
 		return true, nil
 	end
 
-	-- Unknown UDP/TCP (like encrypted VPN or proprietary protocols) defaults to encrypted/neutral
-	-- unless nDPI explicitly flags cleartext/high risk
 	if type(f.risks) == "table" and (tonumber(f.risks.ndpi_risk_score) or 0) >= 80 then
 		return false, "高风险未识别流"
 	end
@@ -348,14 +380,130 @@ local function classify_encryption(f)
 end
 
 ---------------------------------------------------------------------
--- Device Inventory (DHCP + ARP + IPv6 Neighbors)
+-- PassWall2 / Xray Access Log Incremental Parser (Proxy vs Direct)
+---------------------------------------------------------------------
+
+local xray_log_ino = nil
+local xray_log_pos = 0
+local xray_routes_exact = {}   -- "src_ip:src_port>dst_ip:dst_port" -> { route, label, rule, ts }
+local xray_routes_src   = {}   -- "src_ip:src_port" -> { route, label, rule, ts }
+local xray_log_active   = false
+
+local function parse_xray_outbound(outbound)
+	local ob = trim(outbound)
+	local low = ob:lower()
+	if low == "direct" or low:match("^direct[:%-]") then
+		return "direct", "直连 (Xray)", "direct"
+	elseif low == "blackhole" or low:find("block") then
+		return "block", "拦截", ob
+	elseif low == "dns-out" then
+		return nil, nil, nil
+	end
+	-- Format in PassWall2: "default:Reality — managed users-owner" or "ProxyFront:..."
+	local prefix = ob:match("^([^:]+):") or ob
+	if #prefix > 20 then prefix = prefix:sub(1, 20) end
+	return "proxy", "代理 (" .. prefix .. ")", prefix
+end
+
+local function ingest_xray_log_line(line, now)
+	-- Example:
+	-- 2026/11/29 05:32:17.664343 from 192.168.100.148:63931 accepted tcp:198.18.163.15:443 [tcp_redir -> default:Reality — managed users-owner]
+	local src, dst, bracket = line:match("from%s+(%S+)%s+accepted%s+[%w]+:(%S+)%s+%[([^%]]+)%]")
+	if not src or not dst or not bracket then return end
+	if src == "DNS" or src:match("^127%.") or src:match("^%[::1%]") then return end
+
+	local outbound = bracket:match("%->%s*(.+)$")
+	if not outbound then return end
+	local route, label, rule = parse_xray_outbound(outbound)
+	if not route then return end
+
+	local sip, sport = src:match("^(.-):(%d+)$")
+	local dip, dport = dst:match("^(.-):(%d+)$")
+	if not sip or not sport or not dip or not dport then return end
+	sip = strip_brackets(sip)
+	dip = strip_brackets(dip)
+
+	local entry = {
+		route = route,
+		label = label,
+		rule  = rule,
+		ts    = now,
+	}
+	xray_routes_exact[sip .. ":" .. sport .. ">" .. dip .. ":" .. dport] = entry
+	xray_routes_src[sip .. ":" .. sport] = entry
+end
+
+local function poll_xray_log(now)
+	local st = fs.stat(XRAY_LOG_FILE)
+	if not st or st.type ~= "reg" then
+		xray_log_active = false
+		return
+	end
+	xray_log_active = true
+
+	local size = tonumber(st.size) or 0
+	local ino  = st.ino
+	if xray_log_ino ~= ino then
+		-- First open or log rotated: seed from tail (last 256 KiB)
+		xray_log_ino = ino
+		xray_log_pos = math.max(0, size - 262144)
+	elseif size < xray_log_pos then
+		-- Log truncated in place
+		xray_log_pos = 0
+	end
+
+	if size <= xray_log_pos then return end
+
+	local f = io.open(XRAY_LOG_FILE, "r")
+	if not f then return end
+	if xray_log_pos > 0 then
+		f:seek("set", xray_log_pos)
+		-- If we jumped into the middle of the file, discard the partial first line
+		if xray_log_pos == math.max(0, size - 262144) and xray_log_pos > 0 then
+			f:read("*l")
+		end
+	end
+
+	local read_lines = 0
+	for line in f:lines() do
+		ingest_xray_log_line(line, now)
+		read_lines = read_lines + 1
+		if read_lines >= 4000 then break end
+	end
+	xray_log_pos = f:seek() or size
+	f:close()
+
+	-- Prune stale entries
+	local cnt = 0
+	for k, v in pairs(xray_routes_exact) do
+		if (now - v.ts) > XRAY_ROUTE_TTL then
+			xray_routes_exact[k] = nil
+		else
+			cnt = cnt + 1
+		end
+	end
+	if cnt > MAX_XRAY_ROUTES then
+		for k in pairs(xray_routes_exact) do
+			xray_routes_exact[k] = nil
+			cnt = cnt - 1
+			if cnt <= MAX_XRAY_ROUTES then break end
+		end
+	end
+	for k, v in pairs(xray_routes_src) do
+		if (now - v.ts) > XRAY_ROUTE_TTL then
+			xray_routes_src[k] = nil
+		end
+	end
+end
+
+---------------------------------------------------------------------
+-- Device Inventory (DHCP + ARP)
 ---------------------------------------------------------------------
 
 local function load_devices(router_mac)
 	local by_mac = {}
 	local ip_to_mac = {}
 
-	-- 1. DHCP leases (/tmp/dhcp.leases)
 	local leases = read_file(DHCP_LEASES) or ""
 	for line in leases:gmatch("[^\n]+") do
 		local ts, mac, ip, name = line:match("^(%d+)%s+(%S+)%s+(%S+)%s+(%S+)")
@@ -375,7 +523,6 @@ local function load_devices(router_mac)
 		end
 	end
 
-	-- 2. ARP table (/proc/net/arp) for static IPv4 devices
 	local arp = read_file(ARP_FILE) or ""
 	for line in arp:gmatch("[^\n]+") do
 		local ip, _, flags, mac, _, dev = line:match("^(%S+)%s+(%S+)%s+(%S+)%s+(%S+)%s+(%S+)%s+(%S+)")
@@ -400,10 +547,10 @@ local function load_devices(router_mac)
 end
 
 ---------------------------------------------------------------------
--- Conntrack summary (accurate connection counts + optional byte stats)
+-- Conntrack summary (counts + byte counters + redirect/fwmark signal)
 ---------------------------------------------------------------------
 
-local function read_conntrack_summary()
+local function read_conntrack_summary(lan_ip, redir_ports)
 	local ct = { total = 0, tcp = 0, udp = 0, by_tuple = {} }
 	local f = io.open(CONNTRACK_FILE, "r")
 	if not f then
@@ -421,15 +568,26 @@ local function read_conntrack_summary()
 		elseif proto == "udp" then
 			ct.udp = ct.udp + 1
 		end
-		-- Extract tuple & byte counters if nf_conntrack_acct=1
-		-- First src/dst/sport/dport/bytes is original (tx), second is reply (rx)
-		local src, dst, sport, dport, tx_b = line:match("src=(%S+)%s+dst=(%S+)%s+sport=(%d+)%s+dport=(%d+)%s+packets=%d+%s+bytes=(%d+)")
-		if src and tx_b then
-			local _, rx_b = line:match("bytes=%d+.-src=%S+%s+dst=%S+%s+sport=%d+%s+dport=%d+%s+packets=(%d+)%s+bytes=(%d+)")
+		local src, dst, sport, dport = line:match("src=(%S+)%s+dst=(%S+)%s+sport=(%d+)%s+dport=(%d+)")
+		if src then
+			local tx_b = line:match("dport=%d+%s+packets=%d+%s+bytes=(%d+)")
+			local after_first = line:match("dport=%d+%s+.-src=(.+)$")
+			local rsrc, rdst, rsport, rdport, rx_b
+			if after_first then
+				rsrc, rdst, rsport, rdport = after_first:match("^(%S+)%s+dst=(%S+)%s+sport=(%d+)%s+dport=(%d+)")
+				rx_b = after_first:match("dport=%d+%s+packets=%d+%s+bytes=(%d+)")
+			end
+			local mark = tonumber(line:match("mark=(%d+)")) or 0
+			local rport_n = tonumber(rsport) or 0
+			local redirected = (lan_ip ~= "" and rsrc == lan_ip and redir_ports[rport_n] == true)
+			local tproxied   = (mark == PW2_FWMARK)
 			local key = src .. ":" .. sport .. ">" .. dst .. ":" .. dport
 			ct.by_tuple[key] = {
 				tx = tonumber(tx_b) or 0,
 				rx = tonumber(rx_b) or 0,
+				redirected = redirected,
+				tproxied   = tproxied,
+				mark       = mark,
 			}
 		end
 	end
@@ -442,18 +600,22 @@ end
 -- Main Daemon State
 ---------------------------------------------------------------------
 
-local router_mac = get_lan_mac()
-local flows = {}          -- digest -> flow record
-local dns_hints = {}      -- mac -> { { host=..., ts=... }, ... }
+local router_mac   = get_lan_mac()
+local router_ip    = get_lan_ip()
+local redir_ports  = get_xray_redir_ports()
+local flows        = {}
+local dns_hints    = {}
 local today = {
-	date = today_str(os.time()),
-	tx = 0,
-	rx = 0,
+	date      = today_str(os.time()),
+	tx        = 0,
+	rx        = 0,
+	proxy_tx  = 0,
+	proxy_rx  = 0,
+	direct_tx = 0,
+	direct_rx = 0,
 }
 local netifyd_connected = false
-local netifyd_version = ""
 local last_checkpoint = 0
-local flow_count = 0
 
 local function load_today_checkpoint()
 	local path = get_storage_dir() .. "/today.json"
@@ -461,8 +623,12 @@ local function load_today_checkpoint()
 	if not raw then return end
 	local parsed = json.parse(raw)
 	if type(parsed) == "table" and parsed.date == today.date then
-		today.tx = tonumber(parsed.tx) or 0
-		today.rx = tonumber(parsed.rx) or 0
+		today.tx        = tonumber(parsed.tx) or 0
+		today.rx        = tonumber(parsed.rx) or 0
+		today.proxy_tx  = tonumber(parsed.proxy_tx) or 0
+		today.proxy_rx  = tonumber(parsed.proxy_rx) or 0
+		today.direct_tx = tonumber(parsed.direct_tx) or 0
+		today.direct_rx = tonumber(parsed.direct_rx) or 0
 	end
 end
 
@@ -477,19 +643,18 @@ local function check_midnight_rollover(now)
 	local d = today_str(now)
 	if d ~= today.date then
 		today.date = d
-		today.tx = 0
-		today.rx = 0
+		today.tx, today.rx = 0, 0
+		today.proxy_tx, today.proxy_rx = 0, 0
+		today.direct_tx, today.direct_rx = 0, 0
 		save_today_checkpoint(now)
 	end
 end
 
 local function prune_flows(now)
-	local removed = 0
 	local list = {}
 	for digest, rec in pairs(flows) do
 		if (now - rec.last_seen) > FLOW_TTL_SEC then
 			flows[digest] = nil
-			removed = removed + 1
 		else
 			list[#list + 1] = { digest = digest, last_seen = rec.last_seen }
 		end
@@ -499,11 +664,8 @@ local function prune_flows(now)
 		local excess = #list - MAX_FLOWS
 		for i = 1, excess do
 			flows[list[i].digest] = nil
-			removed = removed + 1
 		end
 	end
-	flow_count = #list - math.max(0, #list - MAX_FLOWS)
-	return removed
 end
 
 local function record_dns_hint(mac, host, now)
@@ -514,8 +676,62 @@ local function record_dns_hint(mac, host, now)
 		dns_hints[mac] = list
 	end
 	list[#list + 1] = { host = host, ts = now }
-	if #list > 32 then
-		table.remove(list, 1)
+	if #list > 32 then table.remove(list, 1) end
+end
+
+local function resolve_flow_route(rec, ctb)
+	-- 1. Exact 5-tuple match from Xray access log (highest accuracy)
+	local exact_key = rec.local_ip .. ":" .. rec.local_port .. ">" .. rec.other_ip .. ":" .. rec.other_port
+	local xr = xray_routes_exact[exact_key]
+	if xr then
+		return xr.route, xr.label, xr.rule
+	end
+
+	-- 2. Source ip:port match from Xray access log (covers sniffed domain/FakeIP)
+	local src_key = rec.local_ip .. ":" .. rec.local_port
+	local xs = xray_routes_src[src_key]
+	if xs and (is_fake_ip(rec.other_ip) or (ctb and (ctb.redirected or ctb.tproxied))) then
+		return xs.route, xs.label, xs.rule
+	end
+
+	-- 3. Preserve previously matched Xray decision (if log entry aged out while long-lived flow persists)
+	if rec.route_source == "xray" and rec.route then
+		return rec.route, rec.route_label, rec.route_rule
+	end
+
+	-- 4. Conntrack kernel fallback
+	if ctb then
+		if ctb.redirected or ctb.tproxied then
+			return "proxy", "代理 (存量)", "conntrack"
+		else
+			return "direct", "直连 (内核)", "kernel"
+		end
+	end
+
+	-- 5. FakeIP fallback
+	if is_fake_ip(rec.other_ip) then
+		return "proxy", "代理 (FakeIP)", "fakedns"
+	end
+
+	return "direct", "直连 (内核)", "kernel"
+end
+
+local function credit_today_bytes(route, dtx, drx)
+	if dtx > 0 then
+		today.tx = today.tx + dtx
+		if route == "proxy" then
+			today.proxy_tx = today.proxy_tx + dtx
+		elseif route == "direct" then
+			today.direct_tx = today.direct_tx + dtx
+		end
+	end
+	if drx > 0 then
+		today.rx = today.rx + drx
+		if route == "proxy" then
+			today.proxy_rx = today.proxy_rx + drx
+		elseif route == "direct" then
+			today.direct_rx = today.direct_rx + drx
+		end
 	end
 end
 
@@ -524,9 +740,7 @@ local function handle_event(line, now)
 	if type(ev) ~= "table" then return end
 
 	local ev_type = ev.type
-	if ev_type == "stats" then
-		return
-	end
+	if ev_type == "stats" then return end
 
 	local f = ev.flow
 	if type(f) ~= "table" then return end
@@ -539,7 +753,6 @@ local function handle_event(line, now)
 	end
 
 	if ev_type == "flow" then
-		-- Ignore non-internal (WAN) flows if netifyd ever emits them
 		if ev.internal == false then return end
 
 		local lmac = (f.local_mac or ""):lower()
@@ -549,8 +762,6 @@ local function handle_event(line, now)
 		local lport = tonumber(f.local_port) or 0
 		local oport = tonumber(f.other_port) or 0
 
-		-- Router-local DNS query (local_ip = router, other_type = "local", local_port = 53):
-		-- Learn DNS hint for the LAN client (other_mac) and skip creating a router client row.
 		if f.other_type == "local" and (lport == 53 or lmac == router_mac) then
 			if f.host_server_name and omac ~= "" and omac ~= router_mac then
 				record_dns_hint(omac, f.host_server_name, now)
@@ -558,17 +769,13 @@ local function handle_event(line, now)
 			return
 		end
 
-		-- Skip router's own MAC as client and skip pure multicast/broadcast noise
 		if lmac == router_mac and router_mac ~= "" then return end
 		if is_local_or_multicast_ip(oip) then return end
-		-- Skip pure LAN-to-LAN traffic (e.g. Mac SSHing to router)
 		if f.other_type == "local" and is_lan_ip(oip) then return end
 
 		local sni = (type(f.ssl) == "table" and f.ssl.client_sni) or nil
 		local host = f.host_server_name or sni or ""
-		if host == "" then
-			host = oip
-		end
+		if host == "" then host = oip end
 
 		local app_key, app_label = classify_destination(host, f.detected_application_name, f.detected_protocol_name)
 		local encrypted, risk_reason = classify_encryption(f)
@@ -576,40 +783,41 @@ local function handle_event(line, now)
 		local rec = flows[digest]
 		if not rec then
 			rec = {
-				digest      = digest,
-				mac         = lmac,
-				local_ip    = lip,
-				local_port  = lport,
-				other_ip    = oip,
-				other_port  = oport,
-				ip_protocol = tonumber(f.ip_protocol) or 0,
-				ip_version  = tonumber(f.ip_version) or 4,
-				host        = host,
-				sni         = sni or "",
-				app_key     = app_key,
-				app_label   = app_label,
-				ndpi_app    = f.detected_application_name or "Unknown",
-				proto       = f.detected_protocol_name or "Unknown",
-				encrypted   = encrypted,
-				risk_reason = risk_reason,
-				risk_score  = (type(f.risks) == "table" and tonumber(f.risks.ndpi_risk_score)) or 0,
-				tx_bytes    = 0,
-				rx_bytes    = 0,
-				tick_tx     = 0,
-				tick_rx     = 0,
-				tx_rate     = 0,
-				rx_rate     = 0,
-				ct_tx       = 0,
-				ct_rx       = 0,
-				first_seen  = now,
-				last_seen   = now,
+				digest       = digest,
+				mac          = lmac,
+				local_ip     = lip,
+				local_port   = lport,
+				other_ip     = oip,
+				other_port   = oport,
+				ip_protocol  = tonumber(f.ip_protocol) or 0,
+				ip_version   = tonumber(f.ip_version) or 4,
+				host         = host,
+				sni          = sni or "",
+				app_key      = app_key,
+				app_label    = app_label,
+				ndpi_app     = f.detected_application_name or "Unknown",
+				proto        = f.detected_protocol_name or "Unknown",
+				encrypted    = encrypted,
+				risk_reason  = risk_reason,
+				risk_score   = (type(f.risks) == "table" and tonumber(f.risks.ndpi_risk_score)) or 0,
+				route        = is_fake_ip(oip) and "proxy" or "direct",
+				route_label  = is_fake_ip(oip) and "代理 (FakeIP)" or "直连 (内核)",
+				route_rule   = is_fake_ip(oip) and "fakedns" or "kernel",
+				route_source = "init",
+				tx_bytes     = 0,
+				rx_bytes     = 0,
+				tick_tx      = 0,
+				tick_rx      = 0,
+				tx_rate      = 0,
+				rx_rate      = 0,
+				ct_tx        = 0,
+				ct_rx        = 0,
+				first_seen   = now,
+				last_seen    = now,
 			}
 			flows[digest] = rec
 		else
-			-- Update enrichment fields if netifyd refined DPI detection
-			if host ~= "" and host ~= oip then
-				rec.host = host
-			end
+			if host ~= "" and host ~= oip then rec.host = host end
 			if sni and sni ~= "" then rec.sni = sni end
 			if app_key ~= "unknown" then
 				rec.app_key = app_key
@@ -628,19 +836,17 @@ local function handle_event(line, now)
 	elseif ev_type == "flow_stats" then
 		local rec = flows[digest]
 		if not rec then return end
-		-- In netifyd 4.x flow_stats, local_bytes & other_bytes are interval deltas
 		local d_tx = tonumber(f.local_bytes) or 0
 		local d_rx = tonumber(f.other_bytes) or 0
 		if d_tx > 0 then
 			rec.tx_bytes = rec.tx_bytes + d_tx
 			rec.tick_tx  = rec.tick_tx + d_tx
-			today.tx     = today.tx + d_tx
 		end
 		if d_rx > 0 then
 			rec.rx_bytes = rec.rx_bytes + d_rx
 			rec.tick_rx  = rec.tick_rx + d_rx
-			today.rx     = today.rx + d_rx
 		end
+		credit_today_bytes(rec.route, d_tx, d_rx)
 		rec.last_seen = now
 	end
 end
@@ -652,60 +858,77 @@ end
 local function build_and_publish(now)
 	check_midnight_rollover(now)
 	prune_flows(now)
+	poll_xray_log(now)
 
 	local known_devs, ip_to_mac = load_devices(router_mac)
-	local ct = read_conntrack_summary()
+	local ct = read_conntrack_summary(router_ip, redir_ports)
 
 	local device_map = {}
 	local dest_map = {}
 	local unencrypted_map = {}
 	local conn_list = {}
 
-	-- Seed device_map with known DHCP/ARP devices so idle devices are visible if desired
 	for mac, dev in pairs(known_devs) do
 		device_map[mac] = {
-			mac        = mac,
-			ip         = dev.ip,
-			name       = dev.name,
-			tx_rate    = 0,
-			rx_rate    = 0,
-			tx_bytes   = 0,
-			rx_bytes   = 0,
-			flow_count = 0,
-			dests      = {},
+			mac            = mac,
+			ip             = dev.ip,
+			name           = dev.name,
+			tx_rate        = 0,
+			rx_rate        = 0,
+			proxy_tx_rate  = 0,
+			proxy_rx_rate  = 0,
+			direct_tx_rate = 0,
+			direct_rx_rate = 0,
+			tx_bytes       = 0,
+			rx_bytes       = 0,
+			flow_count     = 0,
+			proxy_flows    = 0,
+			direct_flows   = 0,
+			dests          = {},
 		}
 	end
 
-	local total_tx_rate = 0
-	local total_rx_rate = 0
+	local total_tx_rate, total_rx_rate = 0, 0
+	local proxy_tx_rate, proxy_rx_rate = 0, 0
+	local direct_tx_rate, direct_rx_rate = 0, 0
 	local active_flows = 0
 
 	for _, rec in pairs(flows) do
-		-- Supplement with conntrack byte delta if nf_conntrack_acct=1 provides larger counts
 		local tuple_key = rec.local_ip .. ":" .. rec.local_port .. ">" .. rec.other_ip .. ":" .. rec.other_port
 		local ctb = ct.by_tuple[tuple_key]
+
+		-- Update routing decision using Xray log + conntrack
+		local r_type, r_label, r_rule = resolve_flow_route(rec, ctb)
+		if xray_routes_exact[tuple_key] or xray_routes_src[rec.local_ip .. ":" .. rec.local_port] then
+			rec.route_source = "xray"
+		end
+		rec.route       = r_type
+		rec.route_label = r_label
+		rec.route_rule  = r_rule
+
 		if ctb then
 			local ct_dtx = math.max(0, ctb.tx - rec.ct_tx)
 			local ct_drx = math.max(0, ctb.rx - rec.ct_rx)
 			if rec.ct_tx > 0 or rec.ct_rx > 0 then
+				local extra_tx, extra_rx = 0, 0
 				if ct_dtx > rec.tick_tx then
-					local extra = ct_dtx - rec.tick_tx
-					rec.tx_bytes = rec.tx_bytes + extra
+					extra_tx = ct_dtx - rec.tick_tx
+					rec.tx_bytes = rec.tx_bytes + extra_tx
 					rec.tick_tx  = ct_dtx
-					today.tx     = today.tx + extra
 				end
 				if ct_drx > rec.tick_rx then
-					local extra = ct_drx - rec.tick_rx
-					rec.rx_bytes = rec.rx_bytes + extra
+					extra_rx = ct_drx - rec.tick_rx
+					rec.rx_bytes = rec.rx_bytes + extra_rx
 					rec.tick_rx  = ct_drx
-					today.rx     = today.rx + extra
+				end
+				if extra_tx > 0 or extra_rx > 0 then
+					credit_today_bytes(rec.route, extra_tx, extra_rx)
 				end
 			end
 			rec.ct_tx = ctb.tx
 			rec.ct_rx = ctb.rx
 		end
 
-		-- Smooth rate calculation (B/s)
 		local inst_tx = rec.tick_tx / TICK_SEC
 		local inst_rx = rec.tick_rx / TICK_SEC
 		rec.tx_rate = (inst_tx > 0) and inst_tx or (rec.tx_rate * 0.35)
@@ -715,7 +938,6 @@ local function build_and_publish(now)
 		rec.tick_tx = 0
 		rec.tick_rx = 0
 
-		-- Resolve device MAC
 		local mac = rec.mac
 		if (not mac or mac == "") and rec.local_ip then
 			mac = ip_to_mac[rec.local_ip] or rec.local_ip
@@ -726,15 +948,21 @@ local function build_and_publish(now)
 		if not dm then
 			local kd = known_devs[mac]
 			dm = {
-				mac        = mac,
-				ip         = (kd and kd.ip) or rec.local_ip,
-				name       = (kd and kd.name) or rec.local_ip,
-				tx_rate    = 0,
-				rx_rate    = 0,
-				tx_bytes   = 0,
-				rx_bytes   = 0,
-				flow_count = 0,
-				dests      = {},
+				mac            = mac,
+				ip             = (kd and kd.ip) or rec.local_ip,
+				name           = (kd and kd.name) or rec.local_ip,
+				tx_rate        = 0,
+				rx_rate        = 0,
+				proxy_tx_rate  = 0,
+				proxy_rx_rate  = 0,
+				direct_tx_rate = 0,
+				direct_rx_rate = 0,
+				tx_bytes       = 0,
+				rx_bytes       = 0,
+				flow_count     = 0,
+				proxy_flows    = 0,
+				direct_flows   = 0,
+				dests          = {},
 			}
 			device_map[mac] = dm
 		end
@@ -745,8 +973,20 @@ local function build_and_publish(now)
 		dm.rx_bytes   = dm.rx_bytes + rec.rx_bytes
 		dm.flow_count = dm.flow_count + 1
 		dm.dests[rec.app_key] = true
+		if rec.route == "proxy" then
+			dm.proxy_flows   = dm.proxy_flows + 1
+			dm.proxy_tx_rate = dm.proxy_tx_rate + rec.tx_rate
+			dm.proxy_rx_rate = dm.proxy_rx_rate + rec.rx_rate
+			proxy_tx_rate    = proxy_tx_rate + rec.tx_rate
+			proxy_rx_rate    = proxy_rx_rate + rec.rx_rate
+		elseif rec.route == "direct" then
+			dm.direct_flows   = dm.direct_flows + 1
+			dm.direct_tx_rate = dm.direct_tx_rate + rec.tx_rate
+			dm.direct_rx_rate = dm.direct_rx_rate + rec.rx_rate
+			direct_tx_rate    = direct_tx_rate + rec.tx_rate
+			direct_rx_rate    = direct_rx_rate + rec.rx_rate
+		end
 
-		-- Aggregate destination
 		local dst = dest_map[rec.app_key]
 		if not dst then
 			dst = {
@@ -757,10 +997,14 @@ local function build_and_publish(now)
 				tx_bytes     = 0,
 				rx_bytes     = 0,
 				flow_count   = 0,
+				proxy_flows  = 0,
+				direct_flows = 0,
+				block_flows  = 0,
 				unencrypted  = false,
 				risk_reason  = nil,
 				_devices     = {},
 				_hosts       = {},
+				_rules       = {},
 			}
 			dest_map[rec.app_key] = dst
 		end
@@ -772,6 +1016,14 @@ local function build_and_publish(now)
 		dst.flow_count = dst.flow_count + 1
 		dst._devices[mac] = true
 		if rec.host ~= "" then dst._hosts[rec.host] = true end
+		if rec.route_label then dst._rules[rec.route_label] = true end
+		if rec.route == "proxy" then
+			dst.proxy_flows = dst.proxy_flows + 1
+		elseif rec.route == "direct" then
+			dst.direct_flows = dst.direct_flows + 1
+		elseif rec.route == "block" then
+			dst.block_flows = dst.block_flows + 1
+		end
 
 		if not rec.encrypted then
 			dst.unencrypted = true
@@ -803,6 +1055,9 @@ local function build_and_publish(now)
 			proto       = rec.proto,
 			encrypted   = rec.encrypted,
 			risk_reason = rec.risk_reason,
+			route       = rec.route,
+			route_label = rec.route_label,
+			route_rule  = rec.route_rule,
 			tx_rate     = math.floor(rec.tx_rate + 0.5),
 			rx_rate     = math.floor(rec.rx_rate + 0.5),
 			tx_bytes    = rec.tx_bytes,
@@ -811,7 +1066,6 @@ local function build_and_publish(now)
 		}
 	end
 
-	-- Finalize device list (keep devices with flows OR known DHCP devices)
 	local devices = {}
 	local active_device_count = 0
 	for _, dm in pairs(device_map) do
@@ -819,17 +1073,32 @@ local function build_and_publish(now)
 		for k in pairs(dm.dests) do dest_keys[#dest_keys + 1] = k end
 		local is_active = (dm.tx_rate + dm.rx_rate) > 0
 		if is_active then active_device_count = active_device_count + 1 end
+		local dev_route = "idle"
+		if dm.proxy_flows > 0 and dm.direct_flows > 0 then
+			dev_route = "mixed"
+		elseif dm.proxy_flows > 0 then
+			dev_route = "proxy"
+		elseif dm.direct_flows > 0 then
+			dev_route = "direct"
+		end
 		devices[#devices + 1] = {
-			mac        = dm.mac,
-			ip         = dm.ip,
-			name       = dm.name,
-			tx_rate    = math.floor(dm.tx_rate + 0.5),
-			rx_rate    = math.floor(dm.rx_rate + 0.5),
-			tx_bytes   = dm.tx_bytes,
-			rx_bytes   = dm.rx_bytes,
-			flow_count = dm.flow_count,
-			active     = is_active,
-			dest_keys  = dest_keys,
+			mac            = dm.mac,
+			ip             = dm.ip,
+			name           = dm.name,
+			tx_rate        = math.floor(dm.tx_rate + 0.5),
+			rx_rate        = math.floor(dm.rx_rate + 0.5),
+			proxy_tx_rate  = math.floor(dm.proxy_tx_rate + 0.5),
+			proxy_rx_rate  = math.floor(dm.proxy_rx_rate + 0.5),
+			direct_tx_rate = math.floor(dm.direct_tx_rate + 0.5),
+			direct_rx_rate = math.floor(dm.direct_rx_rate + 0.5),
+			tx_bytes       = dm.tx_bytes,
+			rx_bytes       = dm.rx_bytes,
+			flow_count     = dm.flow_count,
+			proxy_flows    = dm.proxy_flows,
+			direct_flows   = dm.direct_flows,
+			route          = dev_route,
+			active         = is_active,
+			dest_keys      = dest_keys,
 		}
 	end
 	table.sort(devices, function(a, b)
@@ -839,16 +1108,31 @@ local function build_and_publish(now)
 		return (a.name or "") < (b.name or "")
 	end)
 
-	-- Finalize destination list
 	local destinations = {}
 	local active_dest_count = 0
+	local proxy_dest_count, direct_dest_count, mixed_dest_count = 0, 0, 0
 	for _, dst in pairs(dest_map) do
-		local dev_arr = {}
+		local dev_arr, host_arr, rule_arr = {}, {}, {}
 		for m in pairs(dst._devices) do dev_arr[#dev_arr + 1] = m end
-		local host_arr = {}
 		for h in pairs(dst._hosts) do
 			if #host_arr < 8 then host_arr[#host_arr + 1] = h end
 		end
+		for rl in pairs(dst._rules) do rule_arr[#rule_arr + 1] = rl end
+
+		local dst_route = "direct"
+		if dst.proxy_flows > 0 and dst.direct_flows > 0 then
+			dst_route = "mixed"
+			mixed_dest_count = mixed_dest_count + 1
+		elseif dst.proxy_flows > 0 then
+			dst_route = "proxy"
+			proxy_dest_count = proxy_dest_count + 1
+		elseif dst.block_flows > 0 and dst.direct_flows == 0 then
+			dst_route = "block"
+		else
+			dst_route = "direct"
+			direct_dest_count = direct_dest_count + 1
+		end
+
 		local is_active = (dst.tx_rate + dst.rx_rate) > 0
 		if is_active then active_dest_count = active_dest_count + 1 end
 		destinations[#destinations + 1] = {
@@ -859,6 +1143,11 @@ local function build_and_publish(now)
 			tx_bytes     = dst.tx_bytes,
 			rx_bytes     = dst.rx_bytes,
 			flow_count   = dst.flow_count,
+			proxy_flows  = dst.proxy_flows,
+			direct_flows = dst.direct_flows,
+			block_flows  = dst.block_flows,
+			route        = dst_route,
+			route_rules  = rule_arr,
 			device_count = #dev_arr,
 			device_macs  = dev_arr,
 			hosts        = host_arr,
@@ -875,12 +1164,10 @@ local function build_and_publish(now)
 		return (a.name or "") < (b.name or "")
 	end)
 
-	-- Finalize unencrypted alerts
 	local alerts = {}
 	for _, u in pairs(unencrypted_map) do alerts[#alerts + 1] = u end
 	table.sort(alerts, function(a, b) return (a.name or "") < (b.name or "") end)
 
-	-- Sort connections: unencrypted first, then active rate, then total bytes
 	table.sort(conn_list, function(a, b)
 		if a.encrypted ~= b.encrypted then return not a.encrypted end
 		local ra, rb = a.tx_rate + a.rx_rate, b.tx_rate + b.rx_rate
@@ -889,26 +1176,37 @@ local function build_and_publish(now)
 		if ba ~= bb then return ba > bb end
 		return a.last_seen > b.last_seen
 	end)
-	-- Cap JSON payload at 300 rows
 	while #conn_list > 300 do
 		conn_list[#conn_list] = nil
 	end
 
 	local snapshot = {
-		version      = VERSION,
-		timestamp    = now,
-		status       = netifyd_connected and "ok" or "connecting",
+		version           = VERSION,
+		timestamp         = now,
+		status            = netifyd_connected and "ok" or "connecting",
 		netifyd_connected = netifyd_connected,
+		xray_log_active   = xray_log_active,
 		summary = {
 			tx_rate             = math.floor(total_tx_rate + 0.5),
 			rx_rate             = math.floor(total_rx_rate + 0.5),
+			proxy_tx_rate       = math.floor(proxy_tx_rate + 0.5),
+			proxy_rx_rate       = math.floor(proxy_rx_rate + 0.5),
+			direct_tx_rate      = math.floor(direct_tx_rate + 0.5),
+			direct_rx_rate      = math.floor(direct_rx_rate + 0.5),
 			today_tx            = today.tx,
 			today_rx            = today.rx,
+			today_proxy_tx      = today.proxy_tx,
+			today_proxy_rx      = today.proxy_rx,
+			today_direct_tx     = today.direct_tx,
+			today_direct_rx     = today.direct_rx,
 			today_date          = today.date,
 			device_count        = #devices,
 			active_device_count = active_device_count,
 			dest_count          = #destinations,
 			active_dest_count   = active_dest_count,
+			proxy_dest_count    = proxy_dest_count,
+			direct_dest_count   = direct_dest_count,
+			mixed_dest_count    = mixed_dest_count,
 			flow_count          = active_flows,
 			conntrack_total     = ct.total,
 			conntrack_tcp       = ct.tcp,
@@ -953,7 +1251,6 @@ local function main()
 	local last_tick = os.time()
 	local last_reconnect = 0
 
-	-- Publish initial state immediately so UI never waits
 	build_and_publish(last_tick)
 
 	while true do
@@ -975,11 +1272,9 @@ local function main()
 			local fds = { { fd = sock, events = nixio.poll_flags("in", "err", "hup") } }
 			local ready = nixio.poll(fds, 500)
 			if ready and ready > 0 then
-				local revents = fds[1].revents
 				local data, err = sock:recv(32768)
 				if data and #data > 0 then
 					buf = buf .. data
-					-- Process complete lines
 					while true do
 						local nl = buf:find("\n", 1, true)
 						if not nl then break end
@@ -989,7 +1284,6 @@ local function main()
 							pcall(handle_event, line, os.time())
 						end
 					end
-					-- Guard against malformed endless buffer
 					if #buf > 262144 then buf = "" end
 				elseif data == "" or (err and err ~= nixio.const.EAGAIN and err ~= nixio.const.EWOULDBLOCK) then
 					sock:close()
@@ -998,7 +1292,7 @@ local function main()
 				end
 			end
 		else
-			nixio.nanosleep(0, 500000000) -- 500ms
+			nixio.nanosleep(0, 500000000)
 		end
 
 		now = os.time()
@@ -1009,7 +1303,6 @@ local function main()
 	end
 end
 
--- Allow unit-test mode: `netauditd --replay <ndjson-file>`
 if arg[1] == "--replay" and arg[2] then
 	mkdir_p(STATE_DIR)
 	netifyd_connected = true

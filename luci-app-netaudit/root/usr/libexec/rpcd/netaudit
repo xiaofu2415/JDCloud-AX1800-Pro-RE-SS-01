@@ -7,7 +7,7 @@ local json = require "luci.jsonc"
 local fs   = require "nixio.fs"
 
 local STATE_FILE = "/var/run/netaudit/state.json"
-local VERSION    = "0.1.0"
+local VERSION    = "0.2.0"
 
 local function cmd_ok(cmd)
 	local rc = os.execute(cmd .. " >/dev/null 2>&1")
@@ -91,15 +91,17 @@ local methods = {
 		args = {
 			device = "string",
 			app = "string",
+			route = "string",
 			unencrypted_only = true,
 			query = "string",
 		},
 		call = function(args)
 			local state = load_state()
 			local out = {}
-			local dev_q = (args.device or ""):lower()
-			local app_q = (args.app or ""):lower()
-			local q     = (args.query or ""):lower()
+			local dev_q   = (args.device or ""):lower()
+			local app_q   = (args.app or ""):lower()
+			local route_q = (args.route or ""):lower()
+			local q       = (args.query or ""):lower()
 			local ue_only = args.unencrypted_only == true
 
 			for _, c in ipairs(state.connections or {}) do
@@ -117,6 +119,9 @@ local methods = {
 						ok = false
 					end
 				end
+				if ok and route_q ~= "" and (c.route or ""):lower() ~= route_q then
+					ok = false
+				end
 				if ok and ue_only and c.encrypted then
 					ok = false
 				end
@@ -124,7 +129,7 @@ local methods = {
 					local hay = table.concat({
 						c.device_name or "", c.device_ip or "",
 						c.host or "", c.sni or "", c.other_ip or "",
-						c.app_name or "", c.proto or ""
+						c.app_name or "", c.proto or "", c.route_label or ""
 					}, " "):lower()
 					if not hay:find(q, 1, true) then
 						ok = false
@@ -169,7 +174,7 @@ local methods = {
 if arg[1] == "list" then
 	-- Emit exact JSON object schema (empty Lua tables serialize as [] in luci.jsonc,
 	-- which causes rpcd to reject methods with no arguments).
-	print('{"status":{},"flows":{"device":"string","app":"string","unencrypted_only":true,"query":"string"},"control":{"action":"string"}}')
+	print('{"status":{},"flows":{"device":"string","app":"string","route":"string","unencrypted_only":true,"query":"string"},"control":{"action":"string"}}')
 elseif arg[1] == "call" then
 	local method = arg[2]
 	local def = methods[method]

@@ -81,6 +81,7 @@ function destGlyph(dest) {
 		amazon: 'Am',
 		microsoft: 'M',
 		xiaomi: '米',
+		honor: '荣',
 		huawei: '华',
 		oppo: 'O',
 		alibaba: '阿',
@@ -139,11 +140,22 @@ function evalCubicBezier(p0, p1, p2, p3, t) {
 	};
 }
 
+function routeBadgeHtml(route, label, title) {
+	var r = route || 'direct';
+	var cls = 'is-direct';
+	var text = label || '直连';
+	if (r === 'proxy') { cls = 'is-proxy'; text = label || '代理'; }
+	else if (r === 'mixed') { cls = 'is-mixed'; text = label || '混合'; }
+	else if (r === 'block') { cls = 'is-block'; text = label || '拦截'; }
+	return '<span class="na-route-pill ' + cls + '"' + (title ? ' title="' + escHtml(title) + '"' : '') + '>' + escHtml(text) + '</span>';
+}
+
 return view.extend({
 	state: {
 		data: null,
 		selectedDevice: null,
 		selectedDest: null,
+		routeFilter: 'all',
 		showAllDests: false,
 		detailOpen: false,
 		unencryptedOnly: false,
@@ -161,7 +173,7 @@ return view.extend({
 			var link = document.createElement('link');
 			link.id = 'netaudit-stylesheet';
 			link.rel = 'stylesheet';
-			link.href = L.resource('netaudit/netaudit.css') + '?v=0.1.1';
+			link.href = L.resource('netaudit/netaudit.css') + '?v=0.2.0';
 			document.head.appendChild(link);
 		}
 		return callStatus().catch(function() { return null; });
@@ -195,6 +207,7 @@ return view.extend({
 					E('span', { 'class': 'na-legend-item' }, '线越粗，速度越快')
 				]),
 				E('div', { 'class': 'na-controls', 'id': 'na-controls' }, [
+					E('div', { 'class': 'na-route-tabs', 'id': 'na-route-tabs' }),
 					E('button', {
 						'class': 'na-chip-btn',
 						'id': 'na-clear-filter',
@@ -257,8 +270,9 @@ return view.extend({
 							E('thead', {}, [
 								E('tr', {}, [
 									E('th', {}, '设备'),
-									E('th', {}, '域名 / SNI'),
+									E('th', {}, '域名 / SNI（点击复制）'),
 									E('th', {}, '去向'),
+									E('th', {}, '分流 / 出站'),
 									E('th', {}, '协议'),
 									E('th', {}, '安全'),
 									E('th', {}, '实时速率'),
@@ -272,7 +286,8 @@ return view.extend({
 			]),
 
 			// Footer
-			E('div', { 'class': 'na-footer', 'id': 'na-footer' })
+			E('div', { 'class': 'na-footer', 'id': 'na-footer' }),
+			E('div', { 'class': 'na-copy-toast', 'id': 'na-copy-toast' })
 		]);
 
 		this.rootEl = root;
@@ -347,8 +362,42 @@ return view.extend({
 	clearSelection: function() {
 		this.state.selectedDevice = null;
 		this.state.selectedDest = null;
+		this.state.routeFilter = 'all';
 		this.state.unencryptedOnly = false;
 		if (this.state.data) this.applyData(this.state.data);
+	},
+
+	setRouteFilter: function(mode) {
+		this.state.routeFilter = mode || 'all';
+		if (this.state.data) this.applyData(this.state.data);
+	},
+
+	copyText: function(text) {
+		if (!text) return;
+		var toast = document.getElementById('na-copy-toast');
+		var show = function(msg) {
+			if (!toast) return;
+			toast.textContent = msg;
+			toast.classList.add('is-show');
+			clearTimeout(toast._t);
+			toast._t = setTimeout(function() { toast.classList.remove('is-show'); }, 1800);
+		};
+		if (navigator.clipboard && navigator.clipboard.writeText) {
+			navigator.clipboard.writeText(text).then(function() {
+				show('已复制域名：' + text);
+			}).catch(function() {
+				show('已选择：' + text);
+			});
+		} else {
+			var ta = document.createElement('textarea');
+			ta.value = text;
+			ta.style.position = 'fixed';
+			ta.style.opacity = '0';
+			document.body.appendChild(ta);
+			ta.select();
+			try { document.execCommand('copy'); show('已复制域名：' + text); } catch (e) {}
+			document.body.removeChild(ta);
+		}
 	},
 
 	selectDevice: function(mac) {
@@ -383,9 +432,10 @@ return view.extend({
 		this.state.data = data || {};
 		var clearBtn = document.getElementById('na-clear-filter');
 		if (clearBtn) {
-			clearBtn.style.display = (this.state.selectedDevice || this.state.selectedDest || this.state.unencryptedOnly) ? '' : 'none';
+			clearBtn.style.display = (this.state.selectedDevice || this.state.selectedDest || this.state.unencryptedOnly || this.state.routeFilter !== 'all') ? '' : 'none';
 		}
 
+		this.renderRouteTabs();
 		this.renderAlert();
 		this.renderDevices();
 		this.renderRouter();
@@ -400,6 +450,28 @@ return view.extend({
 		var self = this;
 		requestAnimationFrame(function() {
 			self.redrawTopology();
+		});
+	},
+
+	renderRouteTabs: function() {
+		var self = this;
+		var el = document.getElementById('na-route-tabs');
+		if (!el) return;
+		var s = (this.state.data && this.state.data.summary) || {};
+		var cur = this.state.routeFilter || 'all';
+		var tabs = [
+			{ id: 'all',    label: '全部' },
+			{ id: 'proxy',  label: '代理 (' + (s.proxy_dest_count || 0) + ')' },
+			{ id: 'direct', label: '直连 (' + (s.direct_dest_count || 0) + ')' },
+			{ id: 'mixed',  label: '混合 (' + (s.mixed_dest_count || 0) + ')' }
+		];
+		el.innerHTML = tabs.map(function(t) {
+			return '<button type="button" class="na-route-tab' + (cur === t.id ? ' is-active' : '') + '" data-rtab="' + t.id + '">' + t.label + '</button>';
+		}).join('');
+		el.querySelectorAll('[data-rtab]').forEach(function(btn) {
+			btn.addEventListener('click', function() {
+				self.setRouteFilter(btn.getAttribute('data-rtab'));
+			});
 		});
 	},
 
@@ -486,6 +558,9 @@ return view.extend({
 			statusClass = 'na-status-warn';
 		}
 
+		var todayProxy = (s.today_proxy_tx || 0) + (s.today_proxy_rx || 0);
+		var todayDirect = (s.today_direct_tx || 0) + (s.today_direct_rx || 0);
+
 		col.innerHTML = '<div class="na-router-card" id="na-router-box">'
 			+ '<div class="na-router-head">'
 			+ '<div class="na-router-icon">' + routerIconSvg() + '</div>'
@@ -495,11 +570,16 @@ return view.extend({
 			+ '<div class="na-tile"><div class="na-tile-label">↑ 上传</div><div class="na-tile-value is-up">' + fmtRate(s.tx_rate) + '</div></div>'
 			+ '<div class="na-tile"><div class="na-tile-label">↓ 下载</div><div class="na-tile-value is-down">' + fmtRate(s.rx_rate) + '</div></div>'
 			+ '</div>'
+			+ '<div class="na-route-split">'
+			+ '<div class="na-route-split-row">' + routeBadgeHtml('proxy', '代理') + '<span>↑ ' + fmtRate(s.proxy_tx_rate) + ' · ↓ ' + fmtRate(s.proxy_rx_rate) + '</span></div>'
+			+ '<div class="na-route-split-row">' + routeBadgeHtml('direct', '直连') + '<span>↑ ' + fmtRate(s.direct_tx_rate) + ' · ↓ ' + fmtRate(s.direct_rx_rate) + '</span></div>'
+			+ '</div>'
 			+ '<div class="na-router-meta">'
 			+ '<div>' + (s.active_device_count || 0) + ' 台设备正在传输 · 共 ' + (s.device_count || 0) + ' 台</div>'
 			+ '<div>' + (s.active_dest_count || 0) + ' 个去向正在传输 · 共 ' + (s.dest_count || 0) + ' 个</div>'
 			+ '<div>今天累计 ↑ ' + fmtBytes(s.today_tx) + ' ↓ ' + fmtBytes(s.today_rx) + '</div>'
-			+ '<div class="' + statusClass + '">' + statusText + '</div>'
+			+ '<div>分流累计 代理 ' + fmtBytes(todayProxy) + ' · 直连 ' + fmtBytes(todayDirect) + '</div>'
+			+ '<div class="' + statusClass + '">' + statusText + (d.xray_log_active ? ' · Xray 规则已关联' : '') + '</div>'
 			+ '</div>'
 			+ '</div>';
 	},
@@ -508,7 +588,13 @@ return view.extend({
 		var self = this;
 		var col = document.getElementById('na-dests-col');
 		if (!col) return;
-		var dests = (this.state.data && this.state.data.destinations) || [];
+		var allDests = (this.state.data && this.state.data.destinations) || [];
+		var rf = this.state.routeFilter || 'all';
+		var dests = (rf === 'all') ? allDests : allDests.filter(function(d) {
+			if (rf === 'proxy') return d.route === 'proxy' || d.route === 'mixed';
+			if (rf === 'direct') return d.route === 'direct' || d.route === 'mixed';
+			return d.route === rf;
+		});
 		var selDev = this.state.selectedDevice;
 		var selDest = this.state.selectedDest;
 
@@ -517,7 +603,7 @@ return view.extend({
 
 		var html = '<div class="na-col-title">去向 · 连到哪里</div>';
 		if (visible.length === 0) {
-			html += '<div class="na-dest-card"><div class="na-dest-badge">?</div><div class="na-dest-main"><div class="na-dest-name">暂无活跃去向</div><div class="na-dest-sub">产生网络访问后自动识别</div></div></div>';
+			html += '<div class="na-dest-card"><div class="na-dest-badge">?</div><div class="na-dest-main"><div class="na-dest-name">暂无匹配去向</div><div class="na-dest-sub">切换分流筛选或等待流量</div></div></div>';
 		} else {
 			visible.forEach(function(dst) {
 				var isSel = selDest === dst.key;
@@ -531,11 +617,16 @@ return view.extend({
 					: '<span class="na-rate-idle">空闲</span>';
 
 				var subParts = [];
+				var routeTip = '代理 ' + (dst.proxy_flows || 0) + ' 条 · 直连 ' + (dst.direct_flows || 0) + ' 条';
+				if (dst.route_rules && dst.route_rules.length) {
+					routeTip += ' (' + dst.route_rules.join(', ') + ')';
+				}
+				subParts.push(routeBadgeHtml(dst.route, null, routeTip));
 				if (dst.unencrypted) {
 					subParts.push('<span class="na-unenc-pill">未加密</span>');
 				}
 				if (active) {
-					subParts.push('<span>' + (dst.device_count || 1) + ' 台设备在用</span>');
+					subParts.push('<span>' + (dst.device_count || 1) + ' 台设备</span>');
 				} else {
 					subParts.push('<span>' + (dst.flow_count || 0) + ' 个连接</span>');
 				}
@@ -586,15 +677,18 @@ return view.extend({
 		var conns = (this.state.data && this.state.data.connections) || [];
 		var selDev = this.state.selectedDevice;
 		var selDest = this.state.selectedDest;
+		var rf = this.state.routeFilter || 'all';
 		var ueOnly = this.state.unencryptedOnly;
 		var q = this.state.searchQuery;
 
 		return conns.filter(function(c) {
 			if (selDev && c.device_mac !== selDev) return false;
 			if (selDest && c.app_key !== selDest) return false;
+			if (rf === 'proxy' && c.route !== 'proxy') return false;
+			if (rf === 'direct' && c.route !== 'direct') return false;
 			if (ueOnly && c.encrypted) return false;
 			if (q) {
-				var hay = [c.device_name, c.device_ip, c.host, c.sni, c.other_ip, c.app_name, c.proto].join(' ').toLowerCase();
+				var hay = [c.device_name, c.device_ip, c.host, c.sni, c.other_ip, c.app_name, c.proto, c.route_label].join(' ').toLowerCase();
 				if (hay.indexOf(q) === -1) return false;
 			}
 			return true;
@@ -615,10 +709,15 @@ return view.extend({
 		var bar = document.getElementById('na-filter-chips');
 		if (!bar) return;
 		var allConns = (this.state.data && this.state.data.connections) || [];
+		var proxyCount = allConns.filter(function(c) { return c.route === 'proxy'; }).length;
+		var directCount = allConns.filter(function(c) { return c.route === 'direct'; }).length;
 		var ueCount = allConns.filter(function(c) { return !c.encrypted; }).length;
+		var rf = this.state.routeFilter || 'all';
 
-		var html = '<button type="button" class="na-chip-btn' + (!this.state.unencryptedOnly ? ' is-active' : '') + '" data-mode="all">全部 (' + allConns.length + ')</button>'
-			+ '<button type="button" class="na-chip-btn' + (this.state.unencryptedOnly ? ' is-active' : '') + '" data-mode="unenc">未加密 (' + ueCount + ')</button>';
+		var html = '<button type="button" class="na-chip-btn' + (rf === 'all' && !this.state.unencryptedOnly ? ' is-active' : '') + '" data-dfilter="all">全部 (' + allConns.length + ')</button>'
+			+ '<button type="button" class="na-chip-btn' + (rf === 'proxy' ? ' is-active' : '') + '" data-dfilter="proxy">代理 (' + proxyCount + ')</button>'
+			+ '<button type="button" class="na-chip-btn' + (rf === 'direct' ? ' is-active' : '') + '" data-dfilter="direct">直连 (' + directCount + ')</button>'
+			+ '<button type="button" class="na-chip-btn' + (this.state.unencryptedOnly ? ' is-active' : '') + '" data-dfilter="unenc">未加密 (' + ueCount + ')</button>';
 
 		if (this.state.selectedDevice) {
 			html += '<button type="button" class="na-chip-btn is-active" data-clear="dev">设备筛选 ×</button>';
@@ -628,11 +727,18 @@ return view.extend({
 		}
 		bar.innerHTML = html;
 
-		bar.querySelectorAll('[data-mode]').forEach(function(btn) {
+		bar.querySelectorAll('[data-dfilter]').forEach(function(btn) {
 			btn.addEventListener('click', function() {
-				self.state.unencryptedOnly = (btn.getAttribute('data-mode') === 'unenc');
-				self.renderFilterChips();
-				self.renderDetailTable();
+				var mode = btn.getAttribute('data-dfilter');
+				if (mode === 'all') {
+					self.state.routeFilter = 'all';
+					self.state.unencryptedOnly = false;
+				} else if (mode === 'proxy' || mode === 'direct') {
+					self.state.routeFilter = (self.state.routeFilter === mode) ? 'all' : mode;
+				} else if (mode === 'unenc') {
+					self.state.unencryptedOnly = !self.state.unencryptedOnly;
+				}
+				self.applyData(self.state.data);
 			});
 		});
 		bar.querySelectorAll('[data-clear]').forEach(function(btn) {
@@ -643,11 +749,12 @@ return view.extend({
 	},
 
 	renderDetailTable: function() {
+		var self = this;
 		var tbody = document.getElementById('na-conn-tbody');
 		if (!tbody) return;
 		var rows = this.getFilteredConnections();
 		if (rows.length === 0) {
-			tbody.innerHTML = '<tr><td colspan="7" class="na-empty">没有符合当前筛选条件的连接</td></tr>';
+			tbody.innerHTML = '<tr><td colspan="8" class="na-empty">没有符合当前筛选条件的连接</td></tr>';
 			return;
 		}
 		var html = '';
@@ -664,8 +771,9 @@ return view.extend({
 
 			html += '<tr>'
 				+ '<td><strong>' + escHtml(c.device_name || c.device_ip) + '</strong></td>'
-				+ '<td class="na-host-cell" title="' + escHtml(hostLabel + portSuffix) + '">' + escHtml(hostLabel) + (hostLabel === c.other_ip ? portSuffix : '') + '</td>'
+				+ '<td class="na-host-cell" title="点击复制：' + escHtml(hostLabel) + '"><span class="na-copy-host" data-copy="' + escHtml(hostLabel) + '">' + escHtml(hostLabel) + (hostLabel === c.other_ip ? portSuffix : '') + '</span></td>'
 				+ '<td>' + escHtml(c.app_name || '未识别') + '</td>'
+				+ '<td>' + routeBadgeHtml(c.route, c.route_label) + '</td>'
 				+ '<td>' + escHtml(c.proto || '-') + '</td>'
 				+ '<td>' + secCell + '</td>'
 				+ '<td>' + rateCell + '</td>'
@@ -673,6 +781,12 @@ return view.extend({
 				+ '</tr>';
 		});
 		tbody.innerHTML = html;
+
+		tbody.querySelectorAll('.na-copy-host[data-copy]').forEach(function(el) {
+			el.addEventListener('click', function() {
+				self.copyText(el.getAttribute('data-copy'));
+			});
+		});
 	},
 
 	renderFooter: function() {
