@@ -173,10 +173,12 @@ def main():
                 xray = str(Path(sys.argv[3]).resolve())
                 probe = str(Path(self_path).with_name('quic-probe.py'))
                 identity = str(uuid.uuid4())
-                node = {'inbounds':[{'listen':'198.18.0.2','port':14443,'protocol':'vless',
+                node = {'log':{'loglevel':'info'},
+                        'inbounds':[{'listen':'198.18.0.2','port':14443,'protocol':'vless',
                          'settings':{'clients':[{'id':identity}],'decryption':'none'}}],
                         'outbounds':[{'protocol':'freedom'}]}
-                gateway = {'inbounds':[
+                gateway = {'log':{'loglevel':'info'},
+                           'inbounds':[
                             {'tag':'tproxy-v4','listen':'0.0.0.0','port':12346,'protocol':'tunnel',
                              'settings':{'allowedNetwork':'tcp,udp','followRedirect':True},
                              'streamSettings':{'sockopt':{'tproxy':'tproxy'}}},
@@ -210,6 +212,12 @@ def main():
                     assert observed == address+' quic-ok',observed
                     print(f'IPv{family} TLS + authenticated QUIC stream via Xray VLESS exit={address}; direct control passed',flush=True)
             print('Not exercised here: hardware NSS, installed PassWall2 user configuration, Reality/Hysteria2 nodes or device boot',flush=True)
+        except Exception:
+            for fname in ('lab-gateway.log', 'lab-node.log', 'server.err', 'proxy.err'):
+                fp = td / fname
+                if fp.exists():
+                    print(f'=== {fname} ===\n{fp.read_text()[-4000:]}', file=sys.stderr, flush=True)
+            raise
         finally:
             for p in processes: p.terminate()
             for p in processes: p.wait(timeout=5)

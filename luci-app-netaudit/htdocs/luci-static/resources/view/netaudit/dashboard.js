@@ -61,53 +61,245 @@ function routerIconSvg() {
 	return '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="14" width="20" height="7" rx="2"/><path d="M6 17.5h.01"/><path d="M10 17.5h.01"/><path d="M12 14V8"/><path d="M8.5 9.5a5 5 0 0 1 7 0"/><path d="M5.5 6.5a9.2 9.2 0 0 1 13 0"/></svg>';
 }
 
-function destGlyph(dest) {
+// Offline vector brand icons (~45 popular services, zero external requests, zero privacy leak)
+var BRAND_ICONS = {
+	// AI
+	openai: {
+		bg: 'rgba(16,163,127,0.16)', fg: '#10a37f',
+		svg: '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M22.28 9.82a5.98 5.98 0 0 0-.52-4.91 6.05 6.05 0 0 0-6.51-2.9A6.07 6.07 0 0 0 4.98 4.18a5.98 5.98 0 0 0-4 2.9 6.05 6.05 0 0 0 .74 7.1 5.98 5.98 0 0 0 .51 4.91 6.05 6.05 0 0 0 6.51 2.9A5.98 5.98 0 0 0 13.26 24a6.06 6.06 0 0 0 5.77-4.21 5.99 5.99 0 0 0 4-2.9 6.06 6.06 0 0 0-.75-7.07zM13.26 22.43a4.48 4.48 0 0 1-2.88-1.04l.14-.08 4.78-2.76a.8.8 0 0 0 .39-.68v-6.74l2.02 1.17a.07.07 0 0 1 .04.05v5.58a4.5 4.5 0 0 1-4.49 4.5zM3.6 18.3a4.47 4.47 0 0 1-.54-3.01l.14.09 4.78 2.76a.77.77 0 0 0 .78 0l5.84-3.37v2.33a.08.08 0 0 1-.03.06l-4.84 2.79a4.5 4.5 0 0 1-6.13-1.65zM2.34 7.9a4.49 4.49 0 0 1 2.37-1.97V11.6a.77.77 0 0 0 .39.68l5.81 3.35-2.02 1.17a.08.08 0 0 1-.07 0L4 14a4.5 4.5 0 0 1-1.66-6.1zm16.6 3.86L13.1 8.36l2.02-1.16a.08.08 0 0 1 .07 0l4.83 2.79a4.49 4.49 0 0 1-.68 8.1v-5.67a.79.79 0 0 0-.4-.66zm2.01-3.02-.14-.09-4.77-2.78a.78.78 0 0 0-.79 0L9.41 9.23V6.9a.07.07 0 0 1 .03-.06l4.83-2.79a4.5 4.5 0 0 1 6.68 4.69zM8.31 12.86 6.29 11.7a.08.08 0 0 1-.04-.06V6.07a4.5 4.5 0 0 1 7.38-3.45l-.14.08-4.78 2.76a.8.8 0 0 0-.4.68zm1.1-2.37 2.6-1.5 2.6 1.5v3l-2.6 1.5-2.6-1.5z"/></svg>'
+	},
+	anthropic: {
+		bg: 'rgba(217,119,87,0.16)', fg: '#d97757',
+		svg: '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M13.8 4h3.1L22 20h-3.1l-1.1-3.6h-4.7L12 20H8.9L13.8 4zm-.1 9.8h3.1L15.3 8.5l-1.6 5.3zM2 20 7.2 4h3.1L5.1 20H2z"/></svg>'
+	},
+	deepseek: {
+		bg: 'rgba(77,107,254,0.16)', fg: '#4d6bfe',
+		svg: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 13c0-4.5 3.5-8 8-8 3.6 0 6.5 2.2 7.5 5.4.6 1.9-.4 4.1-2.2 5-1.9.9-4.1.6-5.8-.5-1.5-1-3.3-1-4.8-.1C5.1 15.8 4 14.5 4 13z"/><circle cx="14.5" cy="10.5" r="1.2" fill="currentColor" stroke="none"/></svg>'
+	},
+	// Global Tech & Cloud
+	google: {
+		bg: 'rgba(66,133,244,0.14)', fg: '#4285f4',
+		svg: '<svg width="18" height="18" viewBox="0 0 24 24"><path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/><path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/><path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18A10.97 10.97 0 0 0 1 12c0 1.77.42 3.45 1.18 4.93l3.66-2.84z"/><path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"/></svg>'
+	},
+	youtube: {
+		bg: 'rgba(255,0,0,0.14)', fg: '#ff0000',
+		svg: '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M23.5 6.2a3 3 0 0 0-2.1-2.1C19.5 3.5 12 3.5 12 3.5s-7.5 0-9.4.6A3 3 0 0 0 .5 6.2 31.4 31.4 0 0 0 0 12a31.4 31.4 0 0 0 .5 5.8 3 3 0 0 0 2.1 2.1c1.9.6 9.4.6 9.4.6s7.5 0 9.4-.6a3 3 0 0 0 2.1-2.1c.5-1.9.5-5.8.5-5.8s0-3.9-.5-5.8zM9.6 15.6V8.4l6.3 3.6-6.3 3.6z"/></svg>'
+	},
+	apple: {
+		bg: 'rgba(148,163,184,0.18)', fg: 'currentColor',
+		svg: '<svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor"><path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M15.97 6.33c.64-.78 1.08-1.86.96-2.94-.93.04-2.06.62-2.72 1.4-.58.68-1.1 1.79-.96 2.84 1.04.08 2.08-.52 2.72-1.3z"/></svg>'
+	},
+	github: {
+		bg: 'rgba(148,163,184,0.18)', fg: 'currentColor',
+		svg: '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M12 .5A12 12 0 0 0 8.2 23.9c.6.1.8-.3.8-.6v-2.2c-3.3.7-4-1.4-4-1.4-.5-1.4-1.3-1.8-1.3-1.8-1.1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1.1 1.8 2.8 1.3 3.5 1 .1-.8.4-1.3.8-1.6-2.7-.3-5.5-1.3-5.5-5.9 0-1.3.5-2.4 1.2-3.2-.1-.3-.5-1.5.1-3.2 0 0 1-.3 3.3 1.2a11.5 11.5 0 0 1 6 0c2.3-1.5 3.3-1.2 3.3-1.2.7 1.7.2 2.9.1 3.2.8.8 1.2 1.9 1.2 3.2 0 4.6-2.8 5.6-5.5 5.9.4.4.8 1.1.8 2.2v3.3c0 .3.2.7.8.6A12 12 0 0 0 12 .5z"/></svg>'
+	},
+	microsoft: {
+		bg: 'rgba(0,164,239,0.14)', fg: '#00a4ef',
+		svg: '<svg width="16" height="16" viewBox="0 0 24 24"><rect x="2" y="2" width="9.3" height="9.3" fill="#F25022"/><rect x="12.7" y="2" width="9.3" height="9.3" fill="#7FBA00"/><rect x="2" y="12.7" width="9.3" height="9.3" fill="#00A4EF"/><rect x="12.7" y="12.7" width="9.3" height="9.3" fill="#FFB900"/></svg>'
+	},
+	cloudflare: {
+		bg: 'rgba(243,128,32,0.16)', fg: '#f38020',
+		svg: '<svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor"><path d="M16.5 17.5H6.2a3.7 3.7 0 0 1-.5-7.4A5.2 5.2 0 0 1 15.8 9a3.5 3.5 0 0 1 .7 6.9v1.6zm2.6 0h-1.6v-3.1h1.3a1.9 1.9 0 0 1 .3 3.1z"/></svg>'
+	},
+	amazon: {
+		bg: 'rgba(255,153,0,0.16)', fg: '#ff9900',
+		svg: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M7 14V9.5a2.5 2.5 0 0 1 5 0V14m-5-2.2h5"/><path d="M4 17.5c4.5 2.6 11.5 2.6 16-.2"/><path d="M18.5 16l2 1.2-1 2.1"/></svg>'
+	},
+	aws: {
+		bg: 'rgba(255,153,0,0.16)', fg: '#ff9900',
+		svg: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 16.5c4.5 2.8 11.5 2.8 16 0"/><path d="M7 12l2-6 2 6m-3.4-1.8h2.8M13.5 6l1.5 6 1.5-4.5L18 12l1.5-6"/></svg>'
+	},
+	adobe: {
+		bg: 'rgba(250,15,0,0.15)', fg: '#fa0f00',
+		svg: '<svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor"><path d="M14.5 3H22v18l-7.5-18zM9.5 3H2v18L9.5 3zM12 9.6 16.8 21h-3.2l-1.4-3.6H9.3L12 9.6z"/></svg>'
+	},
+	x: {
+		bg: 'rgba(148,163,184,0.18)', fg: 'currentColor',
+		svg: '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M18.24 2.25h3.31l-7.23 8.26L22.82 21.75h-6.66l-5.21-6.82-5.97 6.82H1.67l7.73-8.84L1.25 2.25h6.83l4.71 6.23 5.45-6.23zm-1.16 17.52h1.83L7.08 4.13H5.12l11.96 15.64z"/></svg>'
+	},
+	telegram: {
+		bg: 'rgba(38,165,228,0.16)', fg: '#26a5e4',
+		svg: '<svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor"><path d="M21.9 4.3c.3-1.2-.5-1.7-1.5-1.3L2.8 9.8c-1.2.5-1.2 1.2-.2 1.5l4.5 1.4 10.5-6.6c.5-.3.9-.1.6.2l-8.5 7.7-.3 4.7c.5 0 .7-.2 1-.5l2.3-2.2 4.8 3.5c.9.5 1.5.2 1.7-.8l2.7-14.4z"/></svg>'
+	},
+	discord: {
+		bg: 'rgba(88,101,242,0.16)', fg: '#5865f2',
+		svg: '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M20.3 4.4A19.7 19.7 0 0 0 15.4 3l-.6 1.2a18 18 0 0 0-5.6 0L8.6 3a19.7 19.7 0 0 0-4.9 1.4C.6 9.1-.2 13.7.2 18.2a20 20 0 0 0 6 3l1.3-2.1a13 13 0 0 1-2-.9l.5-.4a14 14 0 0 0 12 0l.5.4a13 13 0 0 1-2 .9l1.3 2.1a20 20 0 0 0 6-3c.5-5.2-.8-9.8-3.5-13.8zM8.5 15.4c-1.1 0-2-1-2-2.3s.9-2.3 2-2.3 2 1 2 2.3-.9 2.3-2 2.3zm7 0c-1.1 0-2-1-2-2.3s.9-2.3 2-2.3 2 1 2 2.3-.9 2.3-2 2.3z"/></svg>'
+	},
+	whatsapp: {
+		bg: 'rgba(37,211,102,0.16)', fg: '#25d366',
+		svg: '<svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2a10 10 0 0 0-8.6 15.1L2 22l5-1.3A10 10 0 1 0 12 2zm5.2 14.1c-.2.6-1.3 1.1-1.8 1.2-.5.1-1.1.1-1.8-.1a14 14 0 0 1-6.5-5.6c-.5-.7-1-1.9-1-2.8s.5-1.5.7-1.7c.2-.2.5-.3.7-.3h.5c.2 0 .4 0 .6.5l.8 2c.1.2.1.4 0 .6l-.4.6c-.1.2-.3.3-.1.6.2.3.9 1.5 2 2.4 1.3 1.1 2.4 1.5 2.7 1.6.3.1.5.1.7-.1l.8-1c.2-.2.4-.2.6-.1l1.9.9c.3.1.5.2.5.4 0 .2 0 .9-.2 1.5z"/></svg>'
+	},
+	netflix: {
+		bg: 'rgba(229,9,20,0.16)', fg: '#e50914',
+		svg: '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M5 2h4.2l5.6 13.6V2H19v20h-4.2L9.2 8.4V22H5V2z"/></svg>'
+	},
+	spotify: {
+		bg: 'rgba(29,185,84,0.16)', fg: '#1db954',
+		svg: '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm4.6 14.4a.7.7 0 0 1-1 .2c-2.6-1.6-6-2-9.9-1.1a.7.7 0 0 1-.3-1.4c4.3-1 8-.5 11 1.3.3.2.4.7.2 1zm1.2-2.7a.9.9 0 0 1-1.2.3c-3-1.8-7.5-2.4-11-1.3a.9.9 0 1 1-.5-1.7c4-1.2 9-.6 12.4 1.5.4.2.5.8.3 1.2zm.1-2.8C14.3 8.8 8.4 8.6 5 9.6a1.1 1.1 0 1 1-.6-2.1c4-1.2 10.5-1 14.6 1.5a1.1 1.1 0 0 1-1.1 1.9z"/></svg>'
+	},
+	steam: {
+		bg: 'rgba(102,192,244,0.16)', fg: '#66c0f4',
+		svg: '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2a10 10 0 0 0-9.9 8.7l5.3 2.2a2.8 2.8 0 0 1 1.6-.5l2.4-3.5v-.1a3.8 3.8 0 1 1 3.8 3.8h-.1l-3.4 2.5a2.8 2.8 0 0 1-5.5.6L2.4 14A10 10 0 1 0 12 2zm3.2 4.3a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z"/></svg>'
+	},
+	meta: {
+		bg: 'rgba(8,102,255,0.16)', fg: '#0866ff',
+		svg: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M4.5 16c-1.5 0-2.5-1.5-2.5-3.8C2 8.7 4 6 6.2 6c1.9 0 3.3 1.8 5.8 5.8 2.5 4 3.9 4.2 5.5 4.2 1.6 0 2.5-1.5 2.5-3.8C20 8.7 18 6 15.8 6c-1.9 0-3.2 1.8-5.8 5.8C7.5 15.8 6.1 16 4.5 16z"/></svg>'
+	},
+	instagram: {
+		bg: 'rgba(225,48,108,0.16)', fg: '#e1306c',
+		svg: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="5"/><circle cx="12" cy="12" r="4"/><circle cx="17.5" cy="6.5" r="1" fill="currentColor" stroke="none"/></svg>'
+	},
+	tiktok: {
+		bg: 'rgba(254,44,85,0.15)', fg: '#fe2c55',
+		svg: '<svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor"><path d="M16.6 5.8A4.8 4.8 0 0 1 15.2 2h-3.1v13.2a2.6 2.6 0 1 1-1.8-2.5V9.5a5.8 5.8 0 1 0 4.9 5.7V8.6a7.8 7.8 0 0 0 4.6 1.5V7a4.8 4.8 0 0 1-3.2-1.2z"/></svg>'
+	},
+	tailscale: {
+		bg: 'rgba(148,163,184,0.18)', fg: 'currentColor',
+		svg: '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="5" r="2.2" opacity=".35"/><circle cx="12" cy="5" r="2.2" opacity=".35"/><circle cx="19" cy="5" r="2.2" opacity=".35"/><circle cx="5" cy="12" r="2.2"/><circle cx="12" cy="12" r="2.2"/><circle cx="19" cy="12" r="2.2"/><circle cx="5" cy="19" r="2.2" opacity=".35"/><circle cx="12" cy="19" r="2.2"/><circle cx="19" cy="19" r="2.2" opacity=".35"/></svg>'
+	},
+	digicert: {
+		bg: 'rgba(1,116,195,0.16)', fg: '#0174c3',
+		svg: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M12 2 4 5v6c0 5.5 3.4 9.6 8 11 4.6-1.4 8-5.5 8-11V5l-8-3z"/><path d="m9 12 2 2 4-4"/></svg>'
+	},
+	// China Ecosystem
+	wechat: {
+		bg: 'rgba(7,193,96,0.16)', fg: '#07c160',
+		svg: '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M9.2 3.5C5 3.5 1.5 6.4 1.5 10c0 2 1.1 3.8 2.8 5l-.7 2.2 2.5-1.3c1 .3 2 .5 3.1.5h.5A6.6 6.6 0 0 1 9 13.8c0-3.3 3.1-6 7-6h.6C15.9 5.3 12.8 3.5 9.2 3.5zM6.6 8.6a1 1 0 1 1 0-2 1 1 0 0 1 0 2zm5 0a1 1 0 1 1 0-2 1 1 0 0 1 0 2zm10.9 5.6c0-2.9-2.8-5.2-6.3-5.2s-6.3 2.3-6.3 5.2 2.8 5.2 6.3 5.2c.8 0 1.6-.1 2.3-.4l2.1 1.1-.6-1.8c1.5-1 2.5-2.5 2.5-4.1zm-8.4-.7a.85.85 0 1 1 0-1.7.85.85 0 0 1 0 1.7zm4.2 0a.85.85 0 1 1 0-1.7.85.85 0 0 1 0 1.7z"/></svg>'
+	},
+	tencent: {
+		bg: 'rgba(18,183,245,0.16)', fg: '#12b7f5',
+		svg: '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2C7.8 2 6.4 5.3 6.4 8.2c0 .6-.8 1.8-1.5 3.2-.6 1.2-.5 2.5.1 2.7.5.2 1-.6 1.3-1.2.4 1.6 1.4 3 2.7 3.8-.7.4-1.7 1.1-1.5 1.7.2.6 2 .8 3.4.5.4-.1.8-.3 1.1-.5.3.2.7.4 1.1.5 1.4.3 3.2.1 3.4-.5.2-.6-.8-1.3-1.5-1.7 1.3-.8 2.3-2.2 2.7-3.8.3.6.8 1.4 1.3 1.2.6-.2.7-1.5.1-2.7-.7-1.4-1.5-2.6-1.5-3.2C17.6 5.3 16.2 2 12 2z"/></svg>'
+	},
+	feishu: {
+		bg: 'rgba(0,214,185,0.16)', fg: '#00d6b9',
+		svg: '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M4.2 5.6 12.8 10 9.6 13.2 3.5 9.8a1 1 0 0 1-.4-1.2l.4-2.4c.1-.5.4-.8.7-.6z" opacity=".75"/><path d="M20.4 7.4 11.2 18.8c-.5.6-1.4.7-2 .2l-4-3.3 8.4-4.5 6.3-4.3c.5-.3.9.1.5.5z"/></svg>'
+	},
+	lark: {
+		bg: 'rgba(0,214,185,0.16)', fg: '#00d6b9',
+		svg: '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M4.2 5.6 12.8 10 9.6 13.2 3.5 9.8a1 1 0 0 1-.4-1.2l.4-2.4c.1-.5.4-.8.7-.6z" opacity=".75"/><path d="M20.4 7.4 11.2 18.8c-.5.6-1.4.7-2 .2l-4-3.3 8.4-4.5 6.3-4.3c.5-.3.9.1.5.5z"/></svg>'
+	},
+	bytedance: {
+		bg: 'rgba(60,140,255,0.16)', fg: '#3c8cff',
+		svg: '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><rect x="3" y="6" width="3" height="12" rx="1.2"/><rect x="8.3" y="10" width="3" height="8" rx="1.2" opacity=".75"/><rect x="13.6" y="7.5" width="3" height="9" rx="1.2" opacity=".88"/><rect x="18.8" y="4" width="3" height="14" rx="1.2"/></svg>'
+	},
+	douyin: {
+		bg: 'rgba(254,44,85,0.15)', fg: '#fe2c55',
+		svg: '<svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor"><path d="M16.6 5.8A4.8 4.8 0 0 1 15.2 2h-3.1v13.2a2.6 2.6 0 1 1-1.8-2.5V9.5a5.8 5.8 0 1 0 4.9 5.7V8.6a7.8 7.8 0 0 0 4.6 1.5V7a4.8 4.8 0 0 1-3.2-1.2z"/></svg>'
+	},
+	doubao: {
+		bg: 'rgba(78,110,242,0.16)', fg: '#4e6ef2',
+		svg: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="8"/><circle cx="9.3" cy="11" r="1.2" fill="currentColor" stroke="none"/><circle cx="14.7" cy="11" r="1.2" fill="currentColor" stroke="none"/><path d="M9.5 15c1.5 1.2 3.5 1.2 5 0" stroke-linecap="round"/></svg>'
+	},
+	bilibili: {
+		bg: 'rgba(251,114,153,0.16)', fg: '#fb7299',
+		svg: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m7 4 3 3m7-3-3 3"/><rect x="3" y="7" width="18" height="13" rx="3"/><path d="M9 12.5v1.8m6-1.8v1.8"/></svg>'
+	},
+	alibaba: { bg: 'rgba(255,106,0,0.16)', fg: '#ff6a00', glyph: '阿' },
+	taobao:  { bg: 'rgba(255,80,0,0.16)',  fg: '#ff5000', glyph: '淘' },
+	alipay:  { bg: 'rgba(22,119,255,0.16)', fg: '#1677ff', glyph: '支' },
+	dingtalk:{ bg: 'rgba(0,137,255,0.16)', fg: '#0089ff', glyph: '钉' },
+	jd:      { bg: 'rgba(228,57,60,0.16)', fg: '#e4393c', glyph: '京' },
+	xiaomi: {
+		bg: 'rgba(255,105,0,0.16)', fg: '#ff6900',
+		svg: '<svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor"><path d="M3 7h8.2a3.8 3.8 0 0 1 3.8 3.8V17h-2.8v-6.2a1 1 0 0 0-1-1H5.8V17H3V7zm4.5 4.8h2.6V17H7.5v-5.2zM18.2 7H21v10h-2.8V7z"/></svg>'
+	},
+	huawei: {
+		bg: 'rgba(207,10,44,0.16)', fg: '#cf0a2c',
+		svg: '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M12 15.5c-.6-3.8-2.6-8.4-1.5-10.5.7-1.3 2.3-1.3 3 0 1.1 2.1-.9 6.7-1.5 10.5zm-1.4.4C7.8 13 4.3 9.7 4.7 7.7c.3-1.4 1.8-2 2.9-1 1.6 1.5 2.4 5.9 3 9.2zm2.8 0c.6-3.3 1.4-7.7 3-9.2 1.1-1 2.6-.4 2.9 1 .4 2-3.1 5.3-5.9 8.2zm-3.7 1.3c-3-.9-6.6-2.5-7-4.2-.3-1.2.8-2.1 2-1.7 1.8.6 3.7 3.5 5 5.9zm4.6 0c1.3-2.4 3.2-5.3 5-5.9 1.2-.4 2.3.5 2 1.7-.4 1.7-4 3.3-7 4.2z"/></svg>'
+	},
+	honor:       { bg: 'rgba(0,181,226,0.16)', fg: '#00b5e2', glyph: '荣' },
+	oppo:        { bg: 'rgba(27,167,132,0.16)', fg: '#1ba784', glyph: 'O' },
+	vivo:        { bg: 'rgba(65,95,255,0.16)', fg: '#415fff', glyph: 'V' },
+	netease:     { bg: 'rgba(212,60,51,0.16)', fg: '#d43c33', glyph: '网' },
+	baidu: {
+		bg: 'rgba(41,50,225,0.16)', fg: '#4e6ef2',
+		svg: '<svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor"><ellipse cx="7" cy="9" rx="1.8" ry="2.5"/><ellipse cx="10.8" cy="6.6" rx="1.7" ry="2.4"/><ellipse cx="14.9" cy="6.8" rx="1.7" ry="2.4"/><ellipse cx="18.2" cy="9.7" rx="1.8" ry="2.5"/><path d="M12 11.2c-3 0-5.4 2.3-5.4 4.7 0 2 1.7 3.1 3.5 3.1.9 0 1.5-.3 1.9-.3s1 .3 1.9.3c1.8 0 3.5-1.1 3.5-3.1 0-2.4-2.4-4.7-5.4-4.7z"/></svg>'
+	},
+	amap:        { bg: 'rgba(30,136,229,0.16)', fg: '#1e88e5', glyph: '高' },
+	meituan:     { bg: 'rgba(245,180,0,0.18)',  fg: '#d49b00', glyph: '美' },
+	eleme:       { bg: 'rgba(0,149,255,0.16)',  fg: '#0095ff', glyph: '饿' },
+	pinduoduo:   { bg: 'rgba(224,46,36,0.16)',  fg: '#e02e24', glyph: '拼' },
+	xiaohongshu: { bg: 'rgba(255,36,66,0.16)',  fg: '#ff2442', glyph: '红' },
+	kuaishou:    { bg: 'rgba(255,73,6,0.16)',   fg: '#ff4906', glyph: '快' },
+	iqiyi:       { bg: 'rgba(0,190,6,0.16)',    fg: '#00be06', glyph: '奇' },
+	zhihu:       { bg: 'rgba(0,102,255,0.16)',  fg: '#0066ff', glyph: '知' },
+	weibo:       { bg: 'rgba(230,22,45,0.16)',  fg: '#e6162d', glyph: '微' },
+	sogou:       { bg: 'rgba(255,102,0,0.16)',  fg: '#ff6600', glyph: '搜' },
+	unknown:     { bg: 'rgba(148,163,184,0.15)', fg: '#94a3b8', glyph: '?' }
+};
+
+var HASH_PALETTE = [
+	{ bg: 'rgba(59,130,246,0.16)',  fg: '#3b82f6' },
+	{ bg: 'rgba(16,185,129,0.16)',  fg: '#10b981' },
+	{ bg: 'rgba(139,92,246,0.16)',  fg: '#8b5cf6' },
+	{ bg: 'rgba(245,158,11,0.16)',  fg: '#d97706' },
+	{ bg: 'rgba(236,72,153,0.16)',  fg: '#ec4899' },
+	{ bg: 'rgba(20,184,166,0.16)',  fg: '#14b8a6' },
+	{ bg: 'rgba(99,102,241,0.16)',  fg: '#6366f1' },
+	{ bg: 'rgba(249,115,22,0.16)',  fg: '#ea580c' }
+];
+
+function hashColor(str) {
+	var h = 0;
+	for (var i = 0; i < str.length; i++) {
+		h = ((h << 5) - h) + str.charCodeAt(i);
+		h |= 0;
+	}
+	return HASH_PALETTE[Math.abs(h) % HASH_PALETTE.length];
+}
+
+function lookupBrandIcon(dest) {
 	var k = String(dest.key || '').toLowerCase();
-	var map = {
-		wechat: '微',
-		unknown: '?',
-		tencent: 'T',
-		lark: 'L',
-		feishu: 'F',
-		apple: 'A',
-		cloudflare: 'C',
-		google: 'G',
-		google_ai: 'G',
-		youtube: 'Y',
-		openai: 'AI',
-		anthropic: 'AI',
-		deepseek: 'DS',
-		github: 'GH',
-		amazon: 'Am',
-		microsoft: 'M',
-		xiaomi: '米',
-		honor: '荣',
-		huawei: '华',
-		doubao: '豆',
-		kuaishou: '快',
-		meituan: '美',
-		eleme: '饿',
-		amap: '高',
-		sogou: '搜',
-		oppo: 'O',
-		alibaba: '阿',
-		alipay: '支',
-		jd: '京',
-		bilibili: 'B',
-		douyin: '抖',
-		tiktok: 'TT',
-		bytedance: '字',
-		baidu: '百',
-		netease: '网',
-		steam: 'S',
-		telegram: 'TG',
-		tailscale: 'TS',
-		netflix: 'N',
-		x: 'X'
-	};
-	if (map[k]) return map[k];
-	var name = String(dest.name || '?').trim();
-	return name.charAt(0).toUpperCase() || '?';
+	var n = String(dest.name || '').toLowerCase();
+	if (BRAND_ICONS[k]) return BRAND_ICONS[k];
+
+	// Prefix / sub-brand match (e.g. "google-deepmind" -> google, "apple-intelligence" -> apple, "tencent-dev" -> tencent)
+	var aliases = [
+		['openai', 'openai'], ['chatgpt', 'openai'],
+		['anthropic', 'anthropic'], ['claude', 'anthropic'],
+		['deepseek', 'deepseek'],
+		['youtube', 'youtube'], ['google', 'google'], ['deepmind', 'google'], ['gemini', 'google'],
+		['apple', 'apple'], ['icloud', 'apple'],
+		['github', 'github'],
+		['microsoft', 'microsoft'], ['azure', 'microsoft'], ['bing', 'microsoft'], ['office', 'microsoft'],
+		['cloudflare', 'cloudflare'],
+		['aws', 'aws'], ['amazon', 'amazon'],
+		['adobe', 'adobe'],
+		['twitter', 'x'],
+		['telegram', 'telegram'], ['discord', 'discord'], ['whatsapp', 'whatsapp'],
+		['netflix', 'netflix'], ['spotify', 'spotify'], ['steam', 'steam'],
+		['facebook', 'meta'], ['meta', 'meta'], ['instagram', 'instagram'],
+		['tiktok', 'tiktok'], ['tailscale', 'tailscale'], ['digicert', 'digicert'],
+		['wechat', 'wechat'], ['weixin', 'wechat'], ['tencent', 'tencent'],
+		['feishu', 'feishu'], ['lark', 'lark'],
+		['douyin', 'douyin'], ['doubao', 'doubao'], ['bytedance', 'bytedance'],
+		['bilibili', 'bilibili'], ['alipay', 'alipay'], ['taobao', 'taobao'], ['alibaba', 'alibaba'], ['aliyun', 'alibaba'],
+		['dingtalk', 'dingtalk'], ['jd', 'jd'], ['xiaomi', 'xiaomi'], ['huawei', 'huawei'],
+		['honor', 'honor'], ['oppo', 'oppo'], ['vivo', 'vivo'], ['netease', 'netease'],
+		['baidu', 'baidu'], ['amap', 'amap'], ['meituan', 'meituan'], ['eleme', 'eleme'],
+		['pinduoduo', 'pinduoduo'], ['pdd', 'pinduoduo'], ['xiaohongshu', 'xiaohongshu'], ['xhs', 'xiaohongshu'],
+		['kuaishou', 'kuaishou'], ['iqiyi', 'iqiyi'], ['zhihu', 'zhihu'], ['weibo', 'weibo'], ['sogou', 'sogou']
+	];
+	for (var i = 0; i < aliases.length; i++) {
+		var pat = aliases[i][0];
+		if (k.indexOf(pat) !== -1 || n.indexOf(pat) !== -1) {
+			return BRAND_ICONS[aliases[i][1]];
+		}
+	}
+	return null;
+}
+
+function destBadgeHtml(dest) {
+	var brand = lookupBrandIcon(dest);
+	if (brand) {
+		var style = 'background:' + brand.bg + ';color:' + brand.fg + ';';
+		var inner = brand.svg ? brand.svg : escHtml(brand.glyph || '?');
+		return '<div class="na-dest-badge" style="' + style + '">' + inner + '</div>';
+	}
+	var label = String(dest.name || '?').trim();
+	var ch = label.charAt(0).toUpperCase() || '?';
+	var col = hashColor(String(dest.key || label));
+	return '<div class="na-dest-badge" style="background:' + col.bg + ';color:' + col.fg + ';">' + escHtml(ch) + '</div>';
 }
 
 function detectDarkMode() {
@@ -180,7 +372,7 @@ return view.extend({
 			var link = document.createElement('link');
 			link.id = 'netaudit-stylesheet';
 			link.rel = 'stylesheet';
-			link.href = L.resource('netaudit/netaudit.css') + '?v=0.3.1';
+			link.href = L.resource('netaudit/netaudit.css') + '?v=0.3.2';
 			document.head.appendChild(link);
 		}
 		return callStatus().catch(function() { return null; });
@@ -289,7 +481,6 @@ return view.extend({
 
 		this.rootEl = root;
 
-		// Defer initial paint until mounted in DOM
 		requestAnimationFrame(function() {
 			self.applyData(initialData);
 			self.setupObservers();
@@ -402,7 +593,6 @@ return view.extend({
 		var nextDev = (this.state.selectedDevice === mac) ? null : mac;
 		this.state.selectedDevice = nextDev;
 		this.state.showAllDests = false;
-		// Keep selectedDest if the newly selected device also talks to it; otherwise clear it
 		if (nextDev && this.state.selectedDest) {
 			var conns = (this.state.data && this.state.data.connections) || [];
 			var hasMatch = conns.some(function(c) {
@@ -416,7 +606,6 @@ return view.extend({
 	selectDest: function(key) {
 		var nextDest = (this.state.selectedDest === key) ? null : key;
 		this.state.selectedDest = nextDest;
-		// Keep selectedDevice intact for compound (device ∩ destination) filtering!
 		if (nextDest && !this.state.detailOpen) {
 			this.state.detailOpen = true;
 			var card = document.getElementById('na-detail-card');
@@ -472,8 +661,6 @@ return view.extend({
 			return d.destinations || [];
 		}
 
-		// When a device is selected, derive destinations strictly for that device
-		// from live connections so unrelated cards disappear and rates/routes match the device.
 		var conns = d.connections || [];
 		var map = {};
 		for (var i = 0; i < conns.length; i++) {
@@ -581,26 +768,6 @@ return view.extend({
 				self.setRouteFilter(btn.getAttribute('data-rtab'));
 			});
 		});
-	},
-
-	renderAlert: function() {
-		var el = document.getElementById('na-alert');
-		var textEl = document.getElementById('na-alert-text');
-		if (!el || !textEl) return;
-
-		var alerts = (this.state.data && this.state.data.alerts) || [];
-		if (alerts.length === 0) {
-			el.classList.remove('is-visible');
-			return;
-		}
-		var names = [];
-		for (var i = 0; i < alerts.length; i++) {
-			var n = alerts[i].name || alerts[i].host;
-			if (n && names.indexOf(n) === -1) names.push(n);
-		}
-		var preview = names.slice(0, 3).join('、') + (names.length > 3 ? ' 等' : '');
-		textEl.textContent = '有 ' + names.length + ' 个去向值得看一眼：' + preview;
-		el.classList.add('is-visible');
 	},
 
 	renderDevices: function() {
@@ -758,7 +925,7 @@ return view.extend({
 				}
 
 				html += '<div class="na-dest-card' + (isSel ? ' is-selected' : '') + (isDim ? ' is-dimmed' : '') + '" data-dest="' + escHtml(dst.key) + '">'
-					+ '<div class="na-dest-badge">' + escHtml(destGlyph(dst)) + '</div>'
+					+ destBadgeHtml(dst)
 					+ '<div class="na-dest-main">'
 					+ '<div class="na-dest-name" title="' + escHtml((dst.hosts || []).join(', ')) + '">' + escHtml(dst.name) + '</div>'
 					+ '<div class="na-dest-sub">' + subParts.join('') + '</div>'
@@ -929,7 +1096,6 @@ return view.extend({
 			var secCell = c.encrypted
 				? '<span class="na-sec-ok">加密</span>'
 				: '<span class="na-sec-warn">' + escHtml(c.risk_reason || '未加密') + '</span>';
-
 			var ipBadge = c.ip_version === 6
 				? '<span class="na-ip-pill is-v6">v6</span> '
 				: '<span class="na-ip-pill">v4</span> ';
@@ -1000,8 +1166,8 @@ return view.extend({
 		var routerRight = { x: rRect.right - rect.left, y: rRect.top - rect.top + rRect.height / 2 };
 
 		var cs = window.getComputedStyle(this.rootEl);
-		var idleColor = cs.getPropertyValue('--na-line-idle').trim() || '#e2e5ec';
-		var activeColor = cs.getPropertyValue('--na-line-active').trim() || '#c8ceda';
+		var idleColor = cs.getPropertyValue('--na-line-idle').trim() || '#d6dbe5';
+		var activeColor = cs.getPropertyValue('--na-line-active').trim() || '#b6bfcf';
 
 		var devices = (this.state.data && this.state.data.devices) || [];
 		var dests = this.getScopedDestinations();
@@ -1124,7 +1290,6 @@ return view.extend({
 			var c = curves[i];
 			var rBase = Math.max(1.8, Math.min(3.4, c.width * 0.45));
 
-			// Upload particles (left -> right, orange)
 			if (c.tx > 0) {
 				var upCount = Math.min(6, Math.max(2, Math.floor(1 + Math.log10(1 + c.tx / 1024))));
 				var upSpeed = 0.22 + Math.min(0.55, Math.log10(1 + c.tx / 512) * 0.16);
@@ -1138,7 +1303,6 @@ return view.extend({
 				}
 			}
 
-			// Download particles (right -> left, blue)
 			if (c.rx > 0) {
 				var dnCount = Math.min(6, Math.max(2, Math.floor(1 + Math.log10(1 + c.rx / 1024))));
 				var dnSpeed = 0.22 + Math.min(0.55, Math.log10(1 + c.rx / 512) * 0.16);
