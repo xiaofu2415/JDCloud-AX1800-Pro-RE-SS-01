@@ -83,6 +83,12 @@ function destGlyph(dest) {
 		xiaomi: '米',
 		honor: '荣',
 		huawei: '华',
+		doubao: '豆',
+		kuaishou: '快',
+		meituan: '美',
+		eleme: '饿',
+		amap: '高',
+		sogou: '搜',
 		oppo: 'O',
 		alibaba: '阿',
 		alipay: '支',
@@ -403,6 +409,7 @@ return view.extend({
 	selectDevice: function(mac) {
 		this.state.selectedDevice = (this.state.selectedDevice === mac) ? null : mac;
 		this.state.selectedDest = null;
+		this.state.showAllDests = false;
 		if (this.state.data) this.applyData(this.state.data);
 	},
 
@@ -453,17 +460,100 @@ return view.extend({
 		});
 	},
 
+	getScopedDestinations: function() {
+		var d = this.state.data || {};
+		var selDev = this.state.selectedDevice;
+		if (!selDev) {
+			return d.destinations || [];
+		}
+
+		// When a device is selected, derive destinations strictly for that device
+		// from live connections so unrelated cards disappear and rates/routes match the device.
+		var conns = d.connections || [];
+		var map = {};
+		for (var i = 0; i < conns.length; i++) {
+			var c = conns[i];
+			if (c.device_mac !== selDev) continue;
+			var key = c.app_key || 'unknown';
+			var item = map[key];
+			if (!item) {
+				item = {
+					key: key,
+					name: c.app_name || '未识别',
+					tx_rate: 0,
+					rx_rate: 0,
+					tx_bytes: 0,
+					rx_bytes: 0,
+					flow_count: 0,
+					proxy_flows: 0,
+					direct_flows: 0,
+					block_flows: 0,
+					device_count: 1,
+					device_macs: [selDev],
+					hosts: [],
+					route_rules: [],
+					unencrypted: false,
+					risk_reason: null
+				};
+				map[key] = item;
+			}
+			item.tx_rate += (c.tx_rate || 0);
+			item.rx_rate += (c.rx_rate || 0);
+			item.tx_bytes += (c.tx_bytes || 0);
+			item.rx_bytes += (c.rx_bytes || 0);
+			item.flow_count += 1;
+			if (c.route === 'proxy') item.proxy_flows += 1;
+			else if (c.route === 'direct') item.direct_flows += 1;
+			else if (c.route === 'block') item.block_flows += 1;
+			if (c.host && item.hosts.indexOf(c.host) === -1 && item.hosts.length < 8) {
+				item.hosts.push(c.host);
+			}
+			if (c.route_label && item.route_rules.indexOf(c.route_label) === -1) {
+				item.route_rules.push(c.route_label);
+			}
+			if (!c.encrypted) {
+				item.unencrypted = true;
+				item.risk_reason = c.risk_reason || '未加密';
+			}
+		}
+
+		var list = Object.keys(map).map(function(k) {
+			var it = map[k];
+			if (it.proxy_flows > 0 && it.direct_flows > 0) it.route = 'mixed';
+			else if (it.proxy_flows > 0) it.route = 'proxy';
+			else if (it.block_flows > 0 && it.direct_flows === 0) it.route = 'block';
+			else it.route = 'direct';
+			it.active = (it.tx_rate + it.rx_rate) > 0;
+			return it;
+		});
+
+		list.sort(function(a, b) {
+			if (a.unencrypted !== b.unencrypted) return a.unencrypted ? -1 : 1;
+			var ra = a.tx_rate + a.rx_rate, rb = b.tx_rate + b.rx_rate;
+			if (ra !== rb) return rb - ra;
+			if (a.flow_count !== b.flow_count) return b.flow_count - a.flow_count;
+			return String(a.name || '').localeCompare(String(b.name || ''));
+		});
+		return list;
+	},
+
 	renderRouteTabs: function() {
 		var self = this;
 		var el = document.getElementById('na-route-tabs');
 		if (!el) return;
-		var s = (this.state.data && this.state.data.summary) || {};
 		var cur = this.state.routeFilter || 'all';
+		var scoped = this.getScopedDestinations();
+		var pCnt = 0, dCnt = 0, mCnt = 0;
+		for (var i = 0; i < scoped.length; i++) {
+			if (scoped[i].route === 'proxy') pCnt++;
+			else if (scoped[i].route === 'direct') dCnt++;
+			else if (scoped[i].route === 'mixed') mCnt++;
+		}
 		var tabs = [
 			{ id: 'all',    label: '全部' },
-			{ id: 'proxy',  label: '代理 (' + (s.proxy_dest_count || 0) + ')' },
-			{ id: 'direct', label: '直连 (' + (s.direct_dest_count || 0) + ')' },
-			{ id: 'mixed',  label: '混合 (' + (s.mixed_dest_count || 0) + ')' }
+			{ id: 'proxy',  label: '代理 (' + pCnt + ')' },
+			{ id: 'direct', label: '直连 (' + dCnt + ')' },
+			{ id: 'mixed',  label: '混合 (' + mCnt + ')' }
 		];
 		el.innerHTML = tabs.map(function(t) {
 			return '<button type="button" class="na-route-tab' + (cur === t.id ? ' is-active' : '') + '" data-rtab="' + t.id + '">' + t.label + '</button>';
@@ -588,7 +678,7 @@ return view.extend({
 		var self = this;
 		var col = document.getElementById('na-dests-col');
 		if (!col) return;
-		var allDests = (this.state.data && this.state.data.destinations) || [];
+		var allDests = this.getScopedDestinations();
 		var rf = this.state.routeFilter || 'all';
 		var dests = (rf === 'all') ? allDests : allDests.filter(function(d) {
 			if (rf === 'proxy') return d.route === 'proxy' || d.route === 'mixed';
@@ -598,18 +688,27 @@ return view.extend({
 		var selDev = this.state.selectedDevice;
 		var selDest = this.state.selectedDest;
 
-		var visible = this.state.showAllDests ? dests : dests.slice(0, MAX_VISIBLE_DESTS);
+		var limit = selDev ? 12 : MAX_VISIBLE_DESTS;
+		var visible = this.state.showAllDests ? dests : dests.slice(0, limit);
 		var hiddenCount = Math.max(0, dests.length - visible.length);
 
-		var html = '<div class="na-col-title">去向 · 连到哪里</div>';
+		var headerTitle = '去向 · 连到哪里';
+		if (selDev) {
+			var devName = selDev;
+			var devs = (this.state.data && this.state.data.devices) || [];
+			for (var i = 0; i < devs.length; i++) {
+				if (devs[i].mac === selDev) { devName = devs[i].name || devs[i].ip || selDev; break; }
+			}
+			headerTitle = '去向 · ' + escHtml(devName) + ' (' + dests.length + ')';
+		}
+
+		var html = '<div class="na-col-title">' + headerTitle + '</div>';
 		if (visible.length === 0) {
-			html += '<div class="na-dest-card"><div class="na-dest-badge">?</div><div class="na-dest-main"><div class="na-dest-name">暂无匹配去向</div><div class="na-dest-sub">切换分流筛选或等待流量</div></div></div>';
+			html += '<div class="na-dest-card"><div class="na-dest-badge">?</div><div class="na-dest-main"><div class="na-dest-name">' + (selDev ? '该设备暂无匹配去向' : '暂无匹配去向') + '</div><div class="na-dest-sub">切换分流筛选或等待流量</div></div></div>';
 		} else {
 			visible.forEach(function(dst) {
 				var isSel = selDest === dst.key;
-				var isDim = false;
-				if (selDest && !isSel) isDim = true;
-				if (selDev && (!dst.device_macs || dst.device_macs.indexOf(selDev) === -1)) isDim = true;
+				var isDim = !!(selDest && !isSel);
 
 				var active = (dst.tx_rate || 0) + (dst.rx_rate || 0) > 0;
 				var rateHtml = active
@@ -625,7 +724,9 @@ return view.extend({
 				if (dst.unencrypted) {
 					subParts.push('<span class="na-unenc-pill">未加密</span>');
 				}
-				if (active) {
+				if (selDev) {
+					subParts.push('<span>' + (dst.flow_count || 0) + ' 个连接</span>');
+				} else if (active) {
 					subParts.push('<span>' + (dst.device_count || 1) + ' 台设备</span>');
 				} else {
 					subParts.push('<span>' + (dst.flow_count || 0) + ' 个连接</span>');
@@ -647,10 +748,10 @@ return view.extend({
 					+ '<div class="na-dest-main"><div class="na-dest-name">其他 ' + hiddenCount + ' 个去向</div><div class="na-dest-sub"><span>显示全部</span></div></div>'
 					+ '<div class="na-rates"><span class="na-rate-idle">空闲</span></div>'
 					+ '</div>';
-			} else if (this.state.showAllDests && dests.length > MAX_VISIBLE_DESTS) {
+			} else if (this.state.showAllDests && dests.length > limit) {
 				html += '<div class="na-dest-card" id="na-more-dests">'
 					+ '<div class="na-dest-badge">▴</div>'
-					+ '<div class="na-dest-main"><div class="na-dest-name">收起部分去向</div><div class="na-dest-sub"><span>仅显示前 ' + MAX_VISIBLE_DESTS + ' 项</span></div></div>'
+					+ '<div class="na-dest-main"><div class="na-dest-name">收起部分去向</div><div class="na-dest-sub"><span>仅显示前 ' + limit + ' 项</span></div></div>'
 					+ '</div>';
 			}
 		}
@@ -836,7 +937,7 @@ return view.extend({
 		var activeColor = cs.getPropertyValue('--na-line-active').trim() || '#c8ceda';
 
 		var devices = (this.state.data && this.state.data.devices) || [];
-		var dests = (this.state.data && this.state.data.destinations) || [];
+		var dests = this.getScopedDestinations();
 		var devByMac = {};
 		devices.forEach(function(d) { devByMac[d.mac] = d; });
 		var destByKey = {};
