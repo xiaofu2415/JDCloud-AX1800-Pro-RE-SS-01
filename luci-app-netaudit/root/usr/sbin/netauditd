@@ -72,6 +72,51 @@ local function get_lan_ip()
 	return line:match("inet%s+([%d%.]+)/") or ""
 end
 
+local function canonical_ip(ip)
+	if not ip or ip == "" then return "" end
+	ip = ip:lower():gsub("^%[", ""):gsub("%]$", "")
+	if not ip:find(":", 1, true) then
+		return ip
+	end
+	-- Expand any compressed IPv6 into canonical 8-group 4-hex-digit form
+	-- so netifyd (compressed), Xray log (compressed), and /proc/net/nf_conntrack (expanded) match 100%.
+	local left, right = ip:match("^(.-)::(.*)$")
+	local groups = {}
+	if left then
+		local lparts, rparts = {}, {}
+		for part in left:gmatch("[^:]+") do lparts[#lparts + 1] = part end
+		for part in right:gmatch("[^:]+") do rparts[#rparts + 1] = part end
+		local zeros = 8 - #lparts - #rparts
+		if zeros < 0 then return ip end
+		for _, p in ipairs(lparts) do groups[#groups + 1] = p end
+		for _ = 1, zeros do groups[#groups + 1] = "0" end
+		for _, p in ipairs(rparts) do groups[#groups + 1] = p end
+	else
+		for part in ip:gmatch("[^:]+") do groups[#groups + 1] = part end
+	end
+	if #groups ~= 8 then return ip end
+	for i = 1, 8 do
+		local n = tonumber(groups[i], 16)
+		if not n then return ip end
+		groups[i] = string.format("%04x", n)
+	end
+	return table.concat(groups, ":")
+end
+
+local function get_lan_ipv6s()
+	local set = {}
+	local p = io.popen("ip -6 -o addr show dev " .. LAN_IFACE .. " 2>/dev/null")
+	if not p then return set end
+	for line in p:lines() do
+		local addr = line:match("inet6%s+([%x:]+)/")
+		if addr then
+			set[canonical_ip(addr)] = true
+		end
+	end
+	p:close()
+	return set
+end
+
 local function get_xray_redir_ports()
 	local ports = { [2001] = true }
 	local raw = read_file(XRAY_CFG_FILE)
@@ -635,8 +680,8 @@ local function ingest_xray_log_line(line, now)
 	local sip, sport = src:match("^(.-):(%d+)$")
 	local dip, dport = dst:match("^(.-):(%d+)$")
 	if not sip or not sport or not dip or not dport then return end
-	sip = strip_brackets(sip)
-	dip = strip_brackets(dip)
+	sip = canonical_ip(strip_brackets(sip))
+	dip = canonical_ip(strip_brackets(dip))
 
 	local entry = { route = route, label = label, rule = rule, ts = now }
 	xray_routes_exact[sip .. ":" .. sport .. ">" .. dip .. ":" .. dport] = entry
@@ -744,7 +789,7 @@ end
 -- Conntrack summary
 ---------------------------------------------------------------------
 
-local function read_conntrack_summary(lan_ip, redir_ports)
+local function read_conntrack_summary(lan_ip, lan_ipv6s, redir_ports)
 	local ct = { total = 0, tcp = 0, udp = 0, by_tuple = {} }
 	local f = io.open(CONNTRACK_FILE, "r")
 	if not f then
@@ -773,9 +818,13 @@ local function read_conntrack_summary(lan_ip, redir_ports)
 			end
 			local mark = tonumber(line:match("mark=(%d+)")) or 0
 			local rport_n = tonumber(rsport) or 0
-			local redirected = (lan_ip ~= "" and rsrc == lan_ip and redir_ports[rport_n] == true)
+			local csrc = canonical_ip(src)
+			local cdst = canonical_ip(dst)
+			local crsrc = canonical_ip(rsrc)
+			local is_router_rsrc = (lan_ip ~= "" and crsrc == lan_ip) or (lan_ipv6s and lan_ipv6s[crsrc] == true) or (crsrc == "0000:0000:0000:0000:0000:0000:0000:0001")
+			local redirected = (is_router_rsrc and redir_ports[rport_n] == true)
 			local tproxied   = (mark == PW2_FWMARK)
-			ct.by_tuple[src .. ":" .. sport .. ">" .. dst .. ":" .. dport] = {
+			ct.by_tuple[csrc .. ":" .. sport .. ">" .. cdst .. ":" .. dport] = {
 				tx = tonumber(tx_b) or 0,
 				rx = tonumber(rx_b) or 0,
 				redirected = redirected,
@@ -795,6 +844,7 @@ end
 
 local router_mac   = get_lan_mac()
 local router_ip    = get_lan_ip()
+local router_ipv6s = get_lan_ipv6s()
 local redir_ports  = get_xray_redir_ports()
 local flows        = {}
 local dns_hints    = {}
@@ -878,11 +928,13 @@ local function record_dns_hint(mac, host, now)
 end
 
 local function resolve_flow_route(rec, ctb)
-	local exact_key = rec.local_ip .. ":" .. rec.local_port .. ">" .. rec.other_ip .. ":" .. rec.other_port
+	local clip = rec.canon_local_ip or canonical_ip(rec.local_ip)
+	local coip = rec.canon_other_ip or canonical_ip(rec.other_ip)
+	local exact_key = clip .. ":" .. rec.local_port .. ">" .. coip .. ":" .. rec.other_port
 	local xr = xray_routes_exact[exact_key]
 	if xr then return xr.route, xr.label, xr.rule end
 
-	local src_key = rec.local_ip .. ":" .. rec.local_port
+	local src_key = clip .. ":" .. rec.local_port
 	local xs = xray_routes_src[src_key]
 	if xs and (is_fake_ip(rec.other_ip) or (ctb and (ctb.redirected or ctb.tproxied))) then
 		return xs.route, xs.label, xs.rule
@@ -957,6 +1009,11 @@ local function handle_event(line, now)
 		if lmac == router_mac and router_mac ~= "" then return end
 		if is_local_or_multicast_ip(oip) then return end
 		if f.other_type == "local" and is_lan_ip(oip) then return end
+		-- Skip LAN-to-router IPv6 NDP / ICMPv6 management traffic
+		local coip = canonical_ip(oip)
+		if router_ipv6s[coip] then return end
+		local pname_up = (f.detected_protocol_name or ""):upper()
+		if pname_up == "ICMPV6" or pname_up == "ICMP" or pname_up == "IGMP" or pname_up == "MDNS" then return end
 
 		local sni = (type(f.ssl) == "table" and f.ssl.client_sni) or nil
 		local host = f.host_server_name or sni or ""
@@ -968,12 +1025,14 @@ local function handle_event(line, now)
 		local rec = flows[digest]
 		if not rec then
 			rec = {
-				digest       = digest,
-				mac          = lmac,
-				local_ip     = lip,
-				local_port   = lport,
-				other_ip     = oip,
-				other_port   = oport,
+				digest         = digest,
+				mac            = lmac,
+				local_ip       = lip,
+				canon_local_ip = canonical_ip(lip),
+				local_port     = lport,
+				other_ip       = oip,
+				canon_other_ip = coip,
+				other_port     = oport,
 				ip_protocol  = tonumber(f.ip_protocol) or 0,
 				ip_version   = tonumber(f.ip_version) or 4,
 				host         = host,
@@ -1055,7 +1114,7 @@ local function build_and_publish(now)
 	end
 
 	local known_devs, ip_to_mac = load_devices(router_mac)
-	local ct = read_conntrack_summary(router_ip, redir_ports)
+	local ct = read_conntrack_summary(router_ip, router_ipv6s, redir_ports)
 
 	local device_map = {}
 	local dest_map = {}
@@ -1077,14 +1136,17 @@ local function build_and_publish(now)
 	local total_tx_rate, total_rx_rate = 0, 0
 	local proxy_tx_rate, proxy_rx_rate = 0, 0
 	local direct_tx_rate, direct_rx_rate = 0, 0
+	local ipv6_flow_count, ipv6_proxy_count, ipv6_direct_count = 0, 0, 0
 	local active_flows = 0
 
 	for _, rec in pairs(flows) do
-		local tuple_key = rec.local_ip .. ":" .. rec.local_port .. ">" .. rec.other_ip .. ":" .. rec.other_port
+		local clip = rec.canon_local_ip or canonical_ip(rec.local_ip)
+		local coip = rec.canon_other_ip or canonical_ip(rec.other_ip)
+		local tuple_key = clip .. ":" .. rec.local_port .. ">" .. coip .. ":" .. rec.other_port
 		local ctb = ct.by_tuple[tuple_key]
 
 		local r_type, r_label, r_rule = resolve_flow_route(rec, ctb)
-		if xray_routes_exact[tuple_key] or xray_routes_src[rec.local_ip .. ":" .. rec.local_port] then
+		if xray_routes_exact[tuple_key] or xray_routes_src[clip .. ":" .. rec.local_port] then
 			rec.route_source = "xray"
 		end
 		rec.route       = r_type
@@ -1172,6 +1234,8 @@ local function build_and_publish(now)
 				key = rec.app_key, name = rec.app_label,
 				tx_rate = 0, rx_rate = 0, tx_bytes = 0, rx_bytes = 0,
 				flow_count = 0, proxy_flows = 0, direct_flows = 0, block_flows = 0,
+				ipv4_proxy_flows = 0, ipv4_direct_flows = 0,
+				ipv6_flows = 0, ipv6_proxy_flows = 0, ipv6_direct_flows = 0,
 				unencrypted = false, risk_reason = nil,
 				_devices = {}, _hosts = {}, _rules = {},
 			}
@@ -1189,6 +1253,20 @@ local function build_and_publish(now)
 		if rec.route == "proxy" then dst.proxy_flows = dst.proxy_flows + 1
 		elseif rec.route == "direct" then dst.direct_flows = dst.direct_flows + 1
 		elseif rec.route == "block" then dst.block_flows = dst.block_flows + 1 end
+		if rec.ip_version == 6 then
+			dst.ipv6_flows = dst.ipv6_flows + 1
+			ipv6_flow_count = ipv6_flow_count + 1
+			if rec.route == "proxy" then
+				dst.ipv6_proxy_flows = dst.ipv6_proxy_flows + 1
+				ipv6_proxy_count = ipv6_proxy_count + 1
+			elseif rec.route == "direct" then
+				dst.ipv6_direct_flows = dst.ipv6_direct_flows + 1
+				ipv6_direct_count = ipv6_direct_count + 1
+			end
+		else
+			if rec.route == "proxy" then dst.ipv4_proxy_flows = dst.ipv4_proxy_flows + 1
+			elseif rec.route == "direct" then dst.ipv4_direct_flows = dst.ipv4_direct_flows + 1 end
+		end
 
 		if not rec.encrypted then
 			dst.unencrypted = true
@@ -1209,6 +1287,7 @@ local function build_and_publish(now)
 			device_mac = mac, device_name = dm.name, device_ip = dm.ip,
 			host = rec.host, sni = rec.sni,
 			other_ip = rec.other_ip, other_port = rec.other_port,
+			ip_version = rec.ip_version,
 			app_key = rec.app_key, app_name = rec.app_label,
 			proto = rec.proto, encrypted = rec.encrypted, risk_reason = rec.risk_reason,
 			route = rec.route, route_label = rec.route_label, route_rule = rec.route_rule,
@@ -1253,7 +1332,7 @@ local function build_and_publish(now)
 
 	local destinations = {}
 	local active_dest_count = 0
-	local proxy_dest_count, direct_dest_count, mixed_dest_count = 0, 0, 0
+	local proxy_dest_count, direct_dest_count, mixed_dest_count, ipv6_bypass_count = 0, 0, 0, 0
 	for _, dst in pairs(dest_map) do
 		local dev_arr, host_arr, rule_arr = {}, {}, {}
 		for m in pairs(dst._devices) do dev_arr[#dev_arr + 1] = m end
@@ -1273,6 +1352,9 @@ local function build_and_publish(now)
 			dst_route = "direct"; direct_dest_count = direct_dest_count + 1
 		end
 
+		local ipv6_bypass = (dst.ipv4_proxy_flows > 0 and dst.ipv6_direct_flows > 0)
+		if ipv6_bypass then ipv6_bypass_count = ipv6_bypass_count + 1 end
+
 		local is_active = (dst.tx_rate + dst.rx_rate) > 0
 		if is_active then active_dest_count = active_dest_count + 1 end
 		destinations[#destinations + 1] = {
@@ -1282,12 +1364,15 @@ local function build_and_publish(now)
 			tx_bytes = dst.tx_bytes, rx_bytes = dst.rx_bytes,
 			flow_count = dst.flow_count,
 			proxy_flows = dst.proxy_flows, direct_flows = dst.direct_flows, block_flows = dst.block_flows,
+			ipv6_flows = dst.ipv6_flows, ipv6_proxy_flows = dst.ipv6_proxy_flows, ipv6_direct_flows = dst.ipv6_direct_flows,
+			ipv6_bypass = ipv6_bypass,
 			route = dst_route, route_rules = rule_arr,
 			device_count = #dev_arr, device_macs = dev_arr, hosts = host_arr,
 			unencrypted = dst.unencrypted, risk_reason = dst.risk_reason, active = is_active,
 		}
 	end
 	table.sort(destinations, function(a, b)
+		if a.ipv6_bypass ~= b.ipv6_bypass then return a.ipv6_bypass end
 		if a.unencrypted ~= b.unencrypted then return a.unencrypted end
 		local ra, rb = a.tx_rate + a.rx_rate, b.tx_rate + b.rx_rate
 		if ra ~= rb then return ra > rb end
@@ -1343,6 +1428,10 @@ local function build_and_publish(now)
 			proxy_dest_count    = proxy_dest_count,
 			direct_dest_count   = direct_dest_count,
 			mixed_dest_count    = mixed_dest_count,
+			ipv6_flow_count     = ipv6_flow_count,
+			ipv6_proxy_count    = ipv6_proxy_count,
+			ipv6_direct_count   = ipv6_direct_count,
+			ipv6_bypass_count   = ipv6_bypass_count,
 			flow_count          = active_flows,
 			conntrack_total     = ct.total,
 			conntrack_tcp       = ct.tcp,

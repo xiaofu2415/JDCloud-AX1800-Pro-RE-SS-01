@@ -162,6 +162,7 @@ return view.extend({
 		selectedDevice: null,
 		selectedDest: null,
 		routeFilter: 'all',
+		ipFilter: 'all',
 		showAllDests: false,
 		detailOpen: false,
 		unencryptedOnly: false,
@@ -179,7 +180,7 @@ return view.extend({
 			var link = document.createElement('link');
 			link.id = 'netaudit-stylesheet';
 			link.rel = 'stylesheet';
-			link.href = L.resource('netaudit/netaudit.css') + '?v=0.2.0';
+			link.href = L.resource('netaudit/netaudit.css') + '?v=0.3.1';
 			document.head.appendChild(link);
 		}
 		return callStatus().catch(function() { return null; });
@@ -359,6 +360,7 @@ return view.extend({
 		this.state.selectedDevice = null;
 		this.state.selectedDest = null;
 		this.state.routeFilter = 'all';
+		this.state.ipFilter = 'all';
 		this.state.unencryptedOnly = false;
 		if (this.state.data) this.applyData(this.state.data);
 	},
@@ -443,7 +445,7 @@ return view.extend({
 		this.state.data = data || {};
 		var clearBtn = document.getElementById('na-clear-filter');
 		if (clearBtn) {
-			clearBtn.style.display = (this.state.selectedDevice || this.state.selectedDest || this.state.unencryptedOnly || this.state.routeFilter !== 'all') ? '' : 'none';
+			clearBtn.style.display = (this.state.selectedDevice || this.state.selectedDest || this.state.unencryptedOnly || this.state.routeFilter !== 'all' || this.state.ipFilter !== 'all') ? '' : 'none';
 		}
 
 		this.renderRouteTabs();
@@ -491,6 +493,10 @@ return view.extend({
 					proxy_flows: 0,
 					direct_flows: 0,
 					block_flows: 0,
+					ipv4_proxy_flows: 0,
+					ipv6_flows: 0,
+					ipv6_proxy_flows: 0,
+					ipv6_direct_flows: 0,
 					device_count: 1,
 					device_macs: [selDev],
 					hosts: [],
@@ -508,6 +514,13 @@ return view.extend({
 			if (c.route === 'proxy') item.proxy_flows += 1;
 			else if (c.route === 'direct') item.direct_flows += 1;
 			else if (c.route === 'block') item.block_flows += 1;
+			if (c.ip_version === 6) {
+				item.ipv6_flows += 1;
+				if (c.route === 'proxy') item.ipv6_proxy_flows += 1;
+				else if (c.route === 'direct') item.ipv6_direct_flows += 1;
+			} else if (c.route === 'proxy') {
+				item.ipv4_proxy_flows += 1;
+			}
 			if (c.host && item.hosts.indexOf(c.host) === -1 && item.hosts.length < 8) {
 				item.hosts.push(c.host);
 			}
@@ -526,11 +539,13 @@ return view.extend({
 			else if (it.proxy_flows > 0) it.route = 'proxy';
 			else if (it.block_flows > 0 && it.direct_flows === 0) it.route = 'block';
 			else it.route = 'direct';
+			it.ipv6_bypass = (it.ipv4_proxy_flows > 0 && it.ipv6_direct_flows > 0);
 			it.active = (it.tx_rate + it.rx_rate) > 0;
 			return it;
 		});
 
 		list.sort(function(a, b) {
+			if (a.ipv6_bypass !== b.ipv6_bypass) return a.ipv6_bypass ? -1 : 1;
 			if (a.unencrypted !== b.unencrypted) return a.unencrypted ? -1 : 1;
 			var ra = a.tx_rate + a.rx_rate, rb = b.tx_rate + b.rx_rate;
 			if (ra !== rb) return rb - ra;
@@ -672,6 +687,8 @@ return view.extend({
 			+ '<div>' + (s.active_dest_count || 0) + ' 个去向正在传输 · 共 ' + (s.dest_count || 0) + ' 个</div>'
 			+ '<div>今天累计 ↑ ' + fmtBytes(s.today_tx) + ' ↓ ' + fmtBytes(s.today_rx) + '</div>'
 			+ '<div>分流累计 代理 ' + fmtBytes(todayProxy) + ' · 直连 ' + fmtBytes(todayDirect) + '</div>'
+			+ '<div>IPv6 连接：代理 ' + (s.ipv6_proxy_count || 0) + ' · 直连 ' + (s.ipv6_direct_count || 0)
+			+ ((s.ipv6_bypass_count || 0) > 0 ? ' · <span class="na-status-err">绕过 ' + s.ipv6_bypass_count + '</span>' : '') + '</div>'
 			+ '<div class="' + statusClass + '">' + statusText + (d.xray_log_active ? ' · Xray 规则已关联' : '') + '</div>'
 			+ '</div>'
 			+ '</div>';
@@ -724,6 +741,11 @@ return view.extend({
 					routeTip += ' (' + dst.route_rules.join(', ') + ')';
 				}
 				subParts.push(routeBadgeHtml(dst.route, null, routeTip));
+				if (dst.ipv6_bypass) {
+					subParts.push('<span class="na-bypass-pill" title="IPv4 走代理但 IPv6 走直连，建议检查 IPv6 分流规则">IPv6 绕过</span>');
+				} else if ((dst.ipv6_flows || 0) > 0) {
+					subParts.push('<span class="na-ip-pill is-v6" title="IPv6 代理 ' + (dst.ipv6_proxy_flows || 0) + ' 条 · IPv6 直连 ' + (dst.ipv6_direct_flows || 0) + ' 条">v6</span>');
+				}
 				if (dst.unencrypted) {
 					subParts.push('<span class="na-unenc-pill">未加密</span>');
 				}
@@ -782,6 +804,7 @@ return view.extend({
 		var selDev = this.state.selectedDevice;
 		var selDest = this.state.selectedDest;
 		var rf = this.state.routeFilter || 'all';
+		var ipf = this.state.ipFilter || 'all';
 		var ueOnly = this.state.unencryptedOnly;
 		var q = this.state.searchQuery;
 
@@ -790,9 +813,11 @@ return view.extend({
 			if (selDest && c.app_key !== selDest) return false;
 			if (rf === 'proxy' && c.route !== 'proxy') return false;
 			if (rf === 'direct' && c.route !== 'direct') return false;
+			if (ipf === 'v6' && c.ip_version !== 6) return false;
+			if (ipf === 'v4' && c.ip_version === 6) return false;
 			if (ueOnly && c.encrypted) return false;
 			if (q) {
-				var hay = [c.device_name, c.device_ip, c.host, c.sni, c.other_ip, c.app_name, c.proto, c.route_label].join(' ').toLowerCase();
+				var hay = [c.device_name, c.device_ip, c.host, c.sni, c.other_ip, c.app_name, c.proto, c.route_label, c.ip_version === 6 ? 'ipv6 v6' : 'ipv4 v4'].join(' ').toLowerCase();
 				if (hay.indexOf(q) === -1) return false;
 			}
 			return true;
@@ -806,7 +831,7 @@ return view.extend({
 		var total = (d.summary && d.summary.conntrack_total) || (d.connections ? d.connections.length : 0);
 		var tracked = d.connections ? d.connections.length : 0;
 		var filtered = this.getFilteredConnections().length;
-		var hasFilter = !!(this.state.selectedDevice || this.state.selectedDest || this.state.unencryptedOnly || this.state.routeFilter !== 'all' || this.state.searchQuery);
+		var hasFilter = !!(this.state.selectedDevice || this.state.selectedDest || this.state.unencryptedOnly || this.state.routeFilter !== 'all' || this.state.ipFilter !== 'all' || this.state.searchQuery);
 		if (hasFilter) {
 			el.textContent = '· 筛选后 ' + filtered + ' / 共 ' + tracked + ' 条连接' + (total > tracked ? '（内核共 ' + total + ' 条）' : '');
 		} else {
@@ -821,7 +846,6 @@ return view.extend({
 		var allConns = (this.state.data && this.state.data.connections) || [];
 		var selDev = this.state.selectedDevice;
 		var selDest = this.state.selectedDest;
-		// Compute route/unencrypted chip counts within the currently selected device/destination scope
 		var scopedConns = allConns.filter(function(c) {
 			if (selDev && c.device_mac !== selDev) return false;
 			if (selDest && c.app_key !== selDest) return false;
@@ -829,12 +853,15 @@ return view.extend({
 		});
 		var proxyCount = scopedConns.filter(function(c) { return c.route === 'proxy'; }).length;
 		var directCount = scopedConns.filter(function(c) { return c.route === 'direct'; }).length;
+		var v6Count = scopedConns.filter(function(c) { return c.ip_version === 6; }).length;
 		var ueCount = scopedConns.filter(function(c) { return !c.encrypted; }).length;
 		var rf = this.state.routeFilter || 'all';
+		var ipf = this.state.ipFilter || 'all';
 
-		var html = '<button type="button" class="na-chip-btn' + (rf === 'all' && !this.state.unencryptedOnly ? ' is-active' : '') + '" data-dfilter="all">全部 (' + scopedConns.length + ')</button>'
+		var html = '<button type="button" class="na-chip-btn' + (rf === 'all' && ipf === 'all' && !this.state.unencryptedOnly ? ' is-active' : '') + '" data-dfilter="all">全部 (' + scopedConns.length + ')</button>'
 			+ '<button type="button" class="na-chip-btn' + (rf === 'proxy' ? ' is-active' : '') + '" data-dfilter="proxy">代理 (' + proxyCount + ')</button>'
 			+ '<button type="button" class="na-chip-btn' + (rf === 'direct' ? ' is-active' : '') + '" data-dfilter="direct">直连 (' + directCount + ')</button>'
+			+ '<button type="button" class="na-chip-btn' + (ipf === 'v6' ? ' is-active' : '') + '" data-dfilter="v6">IPv6 (' + v6Count + ')</button>'
 			+ '<button type="button" class="na-chip-btn' + (this.state.unencryptedOnly ? ' is-active' : '') + '" data-dfilter="unenc">未加密 (' + ueCount + ')</button>';
 
 		if (selDev) {
@@ -860,9 +887,12 @@ return view.extend({
 				var mode = btn.getAttribute('data-dfilter');
 				if (mode === 'all') {
 					self.state.routeFilter = 'all';
+					self.state.ipFilter = 'all';
 					self.state.unencryptedOnly = false;
 				} else if (mode === 'proxy' || mode === 'direct') {
 					self.state.routeFilter = (self.state.routeFilter === mode) ? 'all' : mode;
+				} else if (mode === 'v6') {
+					self.state.ipFilter = (self.state.ipFilter === 'v6') ? 'all' : 'v6';
 				} else if (mode === 'unenc') {
 					self.state.unencryptedOnly = !self.state.unencryptedOnly;
 				}
@@ -900,12 +930,16 @@ return view.extend({
 				? '<span class="na-sec-ok">加密</span>'
 				: '<span class="na-sec-warn">' + escHtml(c.risk_reason || '未加密') + '</span>';
 
+			var ipBadge = c.ip_version === 6
+				? '<span class="na-ip-pill is-v6">v6</span> '
+				: '<span class="na-ip-pill">v4</span> ';
+
 			html += '<tr>'
 				+ '<td><strong>' + escHtml(c.device_name || c.device_ip) + '</strong></td>'
 				+ '<td class="na-host-cell" title="点击复制：' + escHtml(hostLabel) + '"><span class="na-copy-host" data-copy="' + escHtml(hostLabel) + '">' + escHtml(hostLabel) + (hostLabel === c.other_ip ? portSuffix : '') + '</span></td>'
 				+ '<td>' + escHtml(c.app_name || '未识别') + '</td>'
 				+ '<td>' + routeBadgeHtml(c.route, c.route_label) + '</td>'
-				+ '<td>' + escHtml(c.proto || '-') + '</td>'
+				+ '<td>' + ipBadge + escHtml(c.proto || '-') + '</td>'
 				+ '<td>' + secCell + '</td>'
 				+ '<td>' + rateCell + '</td>'
 				+ '<td>↑' + fmtBytes(c.tx_bytes) + ' / ↓' + fmtBytes(c.rx_bytes) + '</td>'
