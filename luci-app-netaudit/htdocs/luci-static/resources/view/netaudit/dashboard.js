@@ -935,13 +935,16 @@ return view.extend({
 		var self = this;
 		var el = document.getElementById('na-footer');
 		if (!el) return;
-		var svc = (this.state.data && this.state.data.service) || {};
-		var uiVer = svc.ui_version || '0.1.0';
-		var daemonVer = svc.daemon_version || '0.1.0';
+		var d = this.state.data || {};
+		var svc = d.service || {};
+		var geo = d.geosite || {};
+		var uiVer = svc.ui_version || '0.3.0';
+		var daemonVer = svc.daemon_version || '0.3.0';
 		var netifyVer = svc.netifyd_version ? (' · netifyd ' + svc.netifyd_version) : '';
+		var geoText = geo.loaded ? (' · Geosite ' + (geo.tags || 0) + ' 品牌库 (' + (geo.domains || 0) + ' 域名)') : '';
 		var running = svc.netauditd_running !== false;
 
-		el.innerHTML = '<span>NetAudit · 界面 ' + escHtml(uiVer) + ' · 后台服务 ' + escHtml(daemonVer) + escHtml(netifyVer) + ' · </span>'
+		el.innerHTML = '<span>NetAudit · 界面 ' + escHtml(uiVer) + ' · 后台服务 ' + escHtml(daemonVer) + escHtml(netifyVer) + escHtml(geoText) + ' · </span>'
 			+ '<a href="#" id="na-toggle-svc">' + (running ? '关闭 NetAudit' : '启动 NetAudit') + '</a>';
 
 		var toggle = document.getElementById('na-toggle-svc');

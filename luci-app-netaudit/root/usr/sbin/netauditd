@@ -1,6 +1,7 @@
 #!/usr/bin/env lua
--- netauditd: Lightweight resident DPI flow & proxy/direct routing aggregator
+-- netauditd: Lightweight resident DPI flow, geosite auto-classifier & proxy/direct aggregator
 -- Subscribes to netifyd Unix socket (/var/run/netifyd/netifyd.sock),
+-- loads /usr/share/v2ray/geosite.dat (v2fly/Loyalsoldier) + /etc/netaudit/custom-domains.conf,
 -- correlates with PassWall2/Xray access log, /proc/net/nf_conntrack,
 -- /tmp/dhcp.leases, and /proc/net/arp, then atomically publishes
 -- /var/run/netaudit/state.json every 2 seconds.
@@ -9,24 +10,27 @@ local nixio = require "nixio"
 local fs    = require "nixio.fs"
 local json  = require "luci.jsonc"
 
-local VERSION        = "0.2.0"
-local NETIFYD_SOCK   = os.getenv("NETAUDIT_NETIFYD_SOCK") or "/var/run/netifyd/netifyd.sock"
-local STATE_DIR      = os.getenv("NETAUDIT_STATE_DIR") or "/var/run/netaudit"
-local STATE_FILE     = STATE_DIR .. "/state.json"
-local STATE_TMP      = STATE_DIR .. "/state.json.tmp"
-local DHCP_LEASES    = os.getenv("NETAUDIT_DHCP_LEASES") or "/tmp/dhcp.leases"
-local ARP_FILE       = os.getenv("NETAUDIT_ARP_FILE") or "/proc/net/arp"
-local CONNTRACK_FILE = os.getenv("NETAUDIT_CONNTRACK_FILE") or "/proc/net/nf_conntrack"
-local XRAY_LOG_FILE  = os.getenv("NETAUDIT_XRAY_LOG") or "/tmp/etc/passwall2/acl/acl_default.log"
-local XRAY_CFG_FILE  = os.getenv("NETAUDIT_XRAY_CFG") or "/tmp/etc/passwall2/acl/acl_default.json"
-local LAN_IFACE      = os.getenv("NETAUDIT_LAN_IFACE") or "br-lan"
-local TICK_SEC       = tonumber(os.getenv("NETAUDIT_TICK_SEC")) or 2
-local FLOW_TTL_SEC   = 120
-local MAX_FLOWS      = 600
-local XRAY_ROUTE_TTL = 300
-local MAX_XRAY_ROUTES = 2000
-local PW2_FWMARK     = 1347639090 -- 0x50535732
+local VERSION          = "0.3.0"
+local NETIFYD_SOCK     = os.getenv("NETAUDIT_NETIFYD_SOCK") or "/var/run/netifyd/netifyd.sock"
+local STATE_DIR        = os.getenv("NETAUDIT_STATE_DIR") or "/var/run/netaudit"
+local STATE_FILE       = STATE_DIR .. "/state.json"
+local STATE_TMP        = STATE_DIR .. "/state.json.tmp"
+local DHCP_LEASES      = os.getenv("NETAUDIT_DHCP_LEASES") or "/tmp/dhcp.leases"
+local ARP_FILE         = os.getenv("NETAUDIT_ARP_FILE") or "/proc/net/arp"
+local CONNTRACK_FILE   = os.getenv("NETAUDIT_CONNTRACK_FILE") or "/proc/net/nf_conntrack"
+local XRAY_LOG_FILE    = os.getenv("NETAUDIT_XRAY_LOG") or "/tmp/etc/passwall2/acl/acl_default.log"
+local XRAY_CFG_FILE    = os.getenv("NETAUDIT_XRAY_CFG") or "/tmp/etc/passwall2/acl/acl_default.json"
+local CUSTOM_DOMAINS   = os.getenv("NETAUDIT_CUSTOM_DOMAINS") or "/etc/netaudit/custom-domains.conf"
+local LAN_IFACE        = os.getenv("NETAUDIT_LAN_IFACE") or "br-lan"
+local TICK_SEC         = tonumber(os.getenv("NETAUDIT_TICK_SEC")) or 2
+local FLOW_TTL_SEC     = 120
+local MAX_FLOWS        = 600
+local XRAY_ROUTE_TTL   = 300
+local MAX_XRAY_ROUTES  = 2000
+local PW2_FWMARK       = 1347639090 -- 0x50535732
 local CHECKPOINT_INTERVAL = 60
+local GEOSITE_CHECK_INTERVAL = 60
+local CUSTOM_CHECK_INTERVAL  = 10
 
 ---------------------------------------------------------------------
 -- Helpers
@@ -129,203 +133,392 @@ local function strip_brackets(ip)
 end
 
 ---------------------------------------------------------------------
--- Smart Domain / SNI -> Friendly App & Service Classifier
+-- Tier 1: Custom User Domain Override (/etc/netaudit/custom-domains.conf)
+-- Tier 2: Micro Built-in Sub-App Split (WeChat / Alipay / Taobao / QQ)
+-- Tier 3: Automatic Geosite.dat Engine (v2fly + Loyalsoldier, 1400+ brands)
 ---------------------------------------------------------------------
 
-local DOMAIN_RULES = {
-	-- Messaging & Social (CN & Global)
+local custom_suffix_map = {}
+local custom_mtime = 0
+local last_custom_check = 0
+
+local function load_custom_domains(now)
+	last_custom_check = now
+	local st = fs.stat(CUSTOM_DOMAINS)
+	if not st or st.type ~= "reg" then
+		if custom_mtime ~= 0 then
+			custom_suffix_map = {}
+			custom_mtime = 0
+		end
+		return
+	end
+	local mt = (tonumber(st.mtime) or 0) .. ":" .. (tonumber(st.size) or 0)
+	if mt == custom_mtime then return end
+	custom_mtime = mt
+
+	local map = {}
+	local raw = read_file(CUSTOM_DOMAINS) or ""
+	for line in raw:gmatch("[^\n]+") do
+		line = trim(line:gsub("#.*$", ""))
+		local dom, label = line:match("^([^=%s]+)%s*=%s*(.+)$")
+		if dom and label then
+			dom = dom:lower():gsub("^%.", "")
+			label = trim(label)
+			if dom ~= "" and label ~= "" then
+				local key = "custom:" .. label:lower():gsub("%s+", "_")
+				map[dom] = { key = key, label = label }
+			end
+		end
+	end
+	custom_suffix_map = map
+end
+
+-- High-frequency CN sub-apps that geosite.dat merges into parent tags (TENCENT / ALIBABA)
+local SUBAPP_RULES = {
 	{ "%.weixin%.qq%.com$",         "wechat",     "微信" },
 	{ "%.wechat%.com$",             "wechat",     "微信" },
 	{ "%.wx%.qq%.com$",             "wechat",     "微信" },
 	{ "%.qpic%.cn$",                "wechat",     "微信" },
 	{ "%.servicewechat%.com$",      "wechat",     "微信" },
-	{ "%.qq%.com$",                 "tencent",    "Tencent" },
-	{ "%.tencent%.com$",            "tencent",    "Tencent" },
-	{ "%.gtimg%.cn$",               "tencent",    "Tencent" },
-	{ "%.myqcloud%.com$",           "tencent",    "Tencent" },
-	{ "%.feishu%.cn$",              "feishu",     "Feishu" },
-	{ "%.larkoffice%.com$",         "lark",       "Lark" },
-	{ "%.larksuite%.com$",          "lark",       "Lark" },
-	{ "%.bytedance%.com$",          "bytedance",  "字节跳动" },
-	{ "%.byteimg%.com$",            "bytedance",  "字节跳动" },
-	{ "%.toutiao%.com$",            "bytedance",  "字节跳动" },
-	{ "%.zijieapi%.com$",           "bytedance",  "字节跳动" },
-	{ "%.ibytedapm%.com$",          "bytedance",  "字节跳动" },
-	{ "%.snssdk%.com$",             "bytedance",  "字节跳动" },
-	{ "pangolin%-sdk%-toutiao",     "bytedance",  "字节跳动" },
-	{ "pglstatp%-toutiao",          "bytedance",  "字节跳动" },
-	{ "%.doubao%.com$",             "doubao",     "豆包" },
-	{ "%.douyin%.com$",             "douyin",     "抖音" },
-	{ "%.douyinpic%.com$",          "douyin",     "抖音" },
-	{ "%.douyincdn%.com$",          "douyin",     "抖音" },
-	{ "%.douyinvod%.com$",          "douyin",     "抖音" },
-	{ "%.amemv%.com$",              "douyin",     "抖音" },
-	{ "%.kuaishou%.com$",           "kuaishou",   "快手" },
-	{ "%.tiktok%.com$",             "tiktok",     "TikTok" },
-	{ "%.tiktokcdn%.com$",          "tiktok",     "TikTok" },
-	{ "%.telegram%.org$",           "telegram",   "Telegram" },
-	{ "%.t%.me$",                   "telegram",   "Telegram" },
-	{ "%.whatsapp%.net$",           "whatsapp",   "WhatsApp" },
-	{ "%.whatsapp%.com$",           "whatsapp",   "WhatsApp" },
-	{ "%.discord%.com$",            "discord",    "Discord" },
-	{ "%.discordapp%.com$",         "discord",    "Discord" },
-	{ "%.x%.com$",                  "x",          "X" },
-	{ "%.twitter%.com$",            "x",          "X" },
-	{ "%.twimg%.com$",              "x",          "X" },
-
-	-- AI Services
-	{ "chatgpt%.com$",              "openai",     "ChatGPT" },
-	{ "%.openai%.com$",             "openai",     "OpenAI" },
-	{ "%.oaistatic%.com$",          "openai",     "OpenAI" },
-	{ "%.anthropic%.com$",          "anthropic",  "Claude" },
-	{ "claude%.ai$",                "anthropic",  "Claude" },
-	{ "%.deepseek%.com$",           "deepseek",   "DeepSeek" },
-	{ "gemini%.google%.com$",       "google_ai",  "Gemini" },
-	{ "%.googleapis%.com$",         "google",     "Google" },
-
-	-- Apple
-	{ "%.apple%.com$",              "apple",      "Apple 服务" },
-	{ "%.icloud%.com$",             "apple",      "Apple 服务" },
-	{ "%.icloud%-content%.com$",    "apple",      "Apple 服务" },
-	{ "%.mzstatic%.com$",           "apple",      "Apple 服务" },
-	{ "%.cdn%-apple%.com$",         "apple",      "Apple 服务" },
-	{ "%.aaplimg%.com$",            "apple",      "Apple 服务" },
-
-	-- Google / YouTube
-	{ "%.youtube%.com$",            "youtube",    "YouTube" },
-	{ "%.googlevideo%.com$",        "youtube",    "YouTube" },
-	{ "%.ytimg%.com$",              "youtube",    "YouTube" },
-	{ "%.google%.com$",             "google",     "Google" },
-	{ "%.gstatic%.com$",            "google",     "Google" },
-	{ "%.googleusercontent%.com$",  "google",     "Google" },
-	{ "%.gvt1%.com$",               "google",     "Google" },
-	{ "%.gvt2%.com$",               "google",     "Google" },
-
-	-- Cloud / Dev / CDN
-	{ "%.cloudflare%.com$",         "cloudflare", "Cloudflare" },
-	{ "%.cloudflare%-dns%.com$",    "cloudflare", "Cloudflare" },
-	{ "%.workers%.dev$",            "cloudflare", "Cloudflare" },
-	{ "%.github%.com$",             "github",     "GitHub" },
-	{ "%.githubusercontent%.com$",  "github",     "GitHub" },
-	{ "%.githubassets%.com$",       "github",     "GitHub" },
-	{ "%.amazonaws%.com$",          "amazon",     "Amazon" },
-	{ "%.amazon%.com$",             "amazon",     "Amazon" },
-	{ "%.microsoft%.com$",          "microsoft",  "Microsoft" },
-	{ "%.msedge%.net$",             "microsoft",  "Microsoft" },
-	{ "%.windows%.com$",            "microsoft",  "Microsoft" },
-	{ "%.live%.com$",               "microsoft",  "Microsoft" },
-	{ "%.office%.com$",             "microsoft",  "Microsoft" },
-	{ "%.office365%.com$",          "microsoft",  "Microsoft" },
-	{ "%.akamai%.net$",             "akamai",     "Akamai" },
-	{ "%.akamaized%.net$",          "akamai",     "Akamai" },
-	{ "%.fastly%.net$",             "fastly",     "Fastly" },
-
-	-- CN Ecosystem & IoT
-	{ "%.xiaomi%.com$",             "xiaomi",     "小米" },
-	{ "%.mi%.com$",                 "xiaomi",     "小米" },
-	{ "%.miui%.com$",               "xiaomi",     "小米" },
-	{ "%.io%.mi%.com$",             "xiaomi",     "小米 IoT" },
-	{ "%.huawei%.com$",             "huawei",     "华为" },
-	{ "%.hicloud%.com$",            "huawei",     "华为" },
-	{ "%.dbankcloud%.com$",         "huawei",     "华为" },
-	{ "%.hihonorcloud%.com$",       "honor",      "荣耀" },
-	{ "%.hihonorcdn%.com$",         "honor",      "荣耀" },
-	{ "%.honor%.com$",              "honor",      "荣耀" },
-	{ "%.heytap%.com$",             "oppo",       "OPPO" },
-	{ "%.coloros%.com$",            "oppo",       "OPPO" },
-	{ "%.oppomobile%.com$",         "oppo",       "OPPO" },
-	{ "%.taobao%.com$",             "alibaba",    "淘宝 / 阿里" },
-	{ "%.tmall%.com$",              "alibaba",    "淘宝 / 阿里" },
-	{ "%.alicdn%.com$",             "alibaba",    "阿里" },
-	{ "%.tbcdn%.cn$",               "alibaba",    "淘宝 / 阿里" },
-	{ "%.aliyuncs%.com$",           "alibaba",    "阿里云" },
 	{ "%.alipay%.com$",             "alipay",     "支付宝" },
-	{ "%.ele%.me$",                 "eleme",      "饿了么" },
-	{ "%.meituan%.com$",            "meituan",    "美团" },
-	{ "%.amap%.com$",               "amap",       "高德地图" },
-	{ "%.sogou%.com$",              "sogou",      "搜狗" },
-	{ "%.jd%.com$",                 "jd",         "京东" },
-	{ "%.360buyimg%.com$",          "jd",         "京东" },
-	{ "%.bilibili%.com$",           "bilibili",   "哔哩哔哩" },
-	{ "%.hdslb%.com$",              "bilibili",   "哔哩哔哩" },
-	{ "%.bilivideo%.com$",          "bilibili",   "哔哩哔哩" },
-	{ "%.baidu%.com$",              "baidu",      "百度" },
-	{ "%.bdstatic%.com$",           "baidu",      "百度" },
-	{ "%.bdurl%.net$",              "baidu",      "百度" },
-	{ "%.163%.com$",                "netease",    "网易" },
-	{ "%.126%.net$",                "netease",    "网易" },
-	{ "%.netease%.com$",            "netease",    "网易" },
-	{ "%.pinduoduo%.com$",          "pdd",        "拼多多" },
-	{ "%.yangkeduo%.com$",          "pdd",        "拼多多" },
-	{ "%.xiaohongshu%.com$",        "xhs",        "小红书" },
-	{ "%.xhscdn%.com$",             "xhs",        "小红书" },
-	{ "%.zhihu%.com$",              "zhihu",      "知乎" },
-	{ "%.weibo%.com$",              "weibo",      "微博" },
-
-	-- Media / Gaming / VPN
-	{ "%.netflix%.com$",            "netflix",    "Netflix" },
-	{ "%.nflxvideo%.net$",          "netflix",    "Netflix" },
-	{ "%.spotify%.com$",            "spotify",    "Spotify" },
-	{ "%.steampowered%.com$",       "steam",      "Steam" },
-	{ "%.steamstatic%.com$",        "steam",      "Steam" },
-	{ "%.tailscale%.com$",          "tailscale",  "Tailscale" },
-	{ "%.tailscale%.io$",           "tailscale",  "Tailscale" },
+	{ "%.alipayobjects%.com$",      "alipay",     "支付宝" },
+	{ "%.taobao%.com$",             "taobao",     "淘宝" },
+	{ "%.tmall%.com$",              "taobao",     "淘宝" },
+	{ "%.tbcdn%.cn$",               "taobao",     "淘宝" },
+	{ "chatgpt%.com$",              "openai",     "ChatGPT" },
 }
 
-local NDPI_APP_LABELS = {
-	wechat     = "微信",
-	tencent    = "Tencent",
-	qq         = "QQ",
-	apple      = "Apple 服务",
-	icloud     = "Apple 服务",
-	google     = "Google",
-	youtube    = "YouTube",
-	cloudflare = "Cloudflare",
-	github     = "GitHub",
-	amazon     = "Amazon",
-	microsoft  = "Microsoft",
-	netflix    = "Netflix",
-	spotify    = "Spotify",
-	telegram   = "Telegram",
-	whatsapp   = "WhatsApp",
-	discord    = "Discord",
-	tiktok     = "TikTok",
-	twitter    = "X",
-	facebook   = "Meta",
-	instagram  = "Instagram",
-	zoom       = "Zoom",
-	steam      = "Steam",
-	xiaomi     = "小米",
-	huawei     = "华为",
-	honor      = "荣耀",
-	alibaba    = "阿里",
-	baidu      = "百度",
-	bilibili   = "哔哩哔哩",
-	feishu     = "Feishu",
-	lark       = "Lark",
-	openai     = "OpenAI",
+-- Friendly labels for popular geosite brand/app tags
+local GEOSITE_LABELS = {
+	FEISHU      = "飞书",
+	LARK        = "Lark",
+	BYTEDANCE   = "字节跳动",
+	DOUYIN      = "抖音",
+	DOUBAO      = "豆包",
+	TIKTOK      = "TikTok",
+	TENCENT     = "Tencent",
+	WECHAT      = "微信",
+	ALIBABA     = "阿里",
+	ALIPAY      = "支付宝",
+	TAOBAO      = "淘宝",
+	DINGTALK    = "钉钉",
+	AMAP        = "高德地图",
+	MEITUAN     = "美团",
+	ELEME       = "饿了么",
+	KUAISHOU    = "快手",
+	BILIBILI    = "哔哩哔哩",
+	XIAOHONGSHU = "小红书",
+	PINDUODUO   = "拼多多",
+	JD          = "京东",
+	XIAOMI      = "小米",
+	HUAWEI      = "华为",
+	HONOR       = "荣耀",
+	OPPO        = "OPPO",
+	VIVO        = "vivo",
+	NETEASE     = "网易",
+	BAIDU       = "百度",
+	SOGOU       = "搜狗",
+	ZHIHU       = "知乎",
+	WEIBO       = "微博",
+	APPLE       = "Apple 服务",
+	ICLOUD      = "Apple 服务",
+	GOOGLE      = "Google",
+	ALPHABET    = "Google",
+	YOUTUBE     = "YouTube",
+	OPENAI      = "OpenAI",
+	ANTHROPIC   = "Claude",
+	DEEPSEEK    = "DeepSeek",
+	GITHUB      = "GitHub",
+	CLOUDFLARE  = "Cloudflare",
+	MICROSOFT   = "Microsoft",
+	AMAZON      = "Amazon",
+	AWS         = "AWS",
+	NETFLIX     = "Netflix",
+	SPOTIFY     = "Spotify",
+	STEAM       = "Steam",
+	TELEGRAM    = "Telegram",
+	WHATSAPP    = "WhatsApp",
+	DISCORD     = "Discord",
+	TWITTER     = "X",
+	X           = "X",
+	FACEBOOK    = "Meta",
+	META        = "Meta",
+	INSTAGRAM   = "Instagram",
+	TAILSCALE   = "Tailscale",
+	DIGICERT    = "DigiCert",
+	AKAMAI      = "Akamai",
+	FASTLY      = "Fastly",
+	ZOOM        = "Zoom",
 }
+
+-- Tag specificity tiers: higher number wins when a domain appears in multiple geosite tags
+local TAG_PRIORITY = {
+	-- Tier 0: mega holding companies
+	ALPHABET = 0,
+	-- Tier 1: parent conglomerates & broad CDN/CA infrastructure
+	BYTEDANCE = 1, TENCENT = 1, ALIBABA = 1, META = 1, FACEBOOK = 1,
+	AMAZON = 1, AWS = 1, AKAMAI = 1, FASTLY = 1, CLOUDFLARE = 1,
+	DIGICERT = 1, LETSENCRYPT = 1, SECTIGO = 1,
+	-- Tier 2: primary ecosystems
+	GOOGLE = 2, APPLE = 2, MICROSOFT = 2, HUAWEI = 2, XIAOMI = 2,
+	BAIDU = 2, NETEASE = 2, OPPO = 2, VIVO = 2, HONOR = 2,
+	-- Specific products (FEISHU, DOUYIN, DOUBAO, YOUTUBE, ICLOUD, OPENAI, DINGTALK, etc.) default to Tier 3!
+}
+
+local SKIP_GEOSITE_TAGS = {
+	["CN"] = true, ["PRIVATE"] = true, ["GFW"] = true, ["GREATFIRE"] = true,
+	["PROXY"] = true, ["DIRECT"] = true, ["WIN-SPY"] = true, ["WIN-UPDATE"] = true,
+	["WIN-EXTRA"] = true, ["APPLE-DEV"] = true, ["MICROSOFT-DEV"] = true,
+	["GOOGLE-PLAY"] = false,
+}
+
+local geosite_suffix_map = {}   -- domain -> code
+local geosite_full_map   = {}   -- exact_domain -> code
+local geosite_info = {
+	loaded  = false,
+	path    = "",
+	tags    = 0,
+	domains = 0,
+	sig     = "",
+}
+local last_geosite_check = 0
+
+local function find_geosite_path()
+	local envp = os.getenv("NETAUDIT_GEOSITE_FILE")
+	if envp and fs.stat(envp, "type") == "reg" then return envp end
+	for _, p in ipairs({
+		"/usr/share/v2ray/geosite.dat",
+		"/usr/share/xray/geosite.dat",
+		"/usr/share/geodata/geosite.dat",
+	}) do
+		if fs.stat(p, "type") == "reg" then return p end
+	end
+	return nil
+end
+
+local function read_varint(s, pos)
+	local res, shift = 0, 0
+	while true do
+		local b = s:byte(pos)
+		if not b then return 0, pos end
+		pos = pos + 1
+		res = res + (b % 128) * (2 ^ shift)
+		if b < 128 then return res, pos end
+		shift = shift + 7
+	end
+end
+
+local function should_skip_geosite_tag(code)
+	if code == "" or SKIP_GEOSITE_TAGS[code] then return true end
+	if code:match("^CATEGORY%-") or code:match("^TLD%-") or code:match("^GEOLOCATION%-") then return true end
+	if code:match("%-ADS$") or code:match("%-ADS%-") or code:match("^ADS%-") then return true end
+	if code:match("^GOOGLE%-TRUST%-SERVICES") then return true end
+	return false
+end
+
+local function normalize_geosite_code(code)
+	-- Fold regional suffixes like APPLE-CN / GOOGLE-CN / CLOUDFLARE-CN into base brand
+	local base = code:match("^([A-Z0-9%-]+)%-CN$")
+	if base and #base >= 2 then
+		return base
+	end
+	if code == "STEAMCN" then return "STEAM" end
+	if code == "ICLOUD" then return "APPLE" end
+	if code == "ALPHABET" then return "GOOGLE" end
+	return code
+end
+
+local function tag_prio(raw_code)
+	local p = TAG_PRIORITY[raw_code]
+	if p ~= nil then return p end
+	return 3
+end
+
+local function read_varint_file(f)
+	local res, shift = 0, 0
+	while true do
+		local c = f:read(1)
+		if not c then return nil end
+		local b = c:byte(1)
+		res = res + (b % 128) * (2 ^ shift)
+		if b < 128 then return res end
+		shift = shift + 7
+	end
+end
+
+local function load_geosite(now)
+	last_geosite_check = now
+	local path = find_geosite_path()
+	if not path then return end
+	local st = fs.stat(path)
+	if not st then return end
+	local sig = (tonumber(st.mtime) or 0) .. ":" .. (tonumber(st.size) or 0)
+	if sig == geosite_info.sig and geosite_info.loaded then return end
+
+	local f = io.open(path, "rb")
+	if not f then return end
+
+	-- Free previous tables before streaming to avoid 2x peak memory on reload
+	geosite_suffix_map = {}
+	geosite_full_map   = {}
+	collectgarbage("collect")
+
+	local smap, fmap = {}, {}
+	local tags, domains = 0, 0
+
+	while true do
+		local tag = read_varint_file(f)
+		if not tag then break end
+		local wire = tag % 8
+		local field = math.floor(tag / 8)
+		if wire == 2 then
+			local slen = read_varint_file(f)
+			if not slen then break end
+			if field == 1 then
+				local entry = f:read(slen)
+				if not entry or #entry < slen then break end
+				-- First pass: extract country_code quickly so skipped tags allocate nothing
+				local raw_code = ""
+				local p, elen = 1, #entry
+				while p <= elen do
+					local t2; t2, p = read_varint(entry, p)
+					local w2, f2 = t2 % 8, math.floor(t2 / 8)
+					if w2 == 2 then
+						local l2; l2, p = read_varint(entry, p)
+						if f2 == 1 then
+							raw_code = entry:sub(p, p + l2 - 1)
+							break
+						end
+						p = p + l2
+					elseif w2 == 0 then
+						local _; _, p = read_varint(entry, p)
+					else break end
+				end
+
+				if not should_skip_geosite_tag(raw_code) then
+					local norm = normalize_geosite_code(raw_code)
+					local prio = tag_prio(raw_code)
+					tags = tags + 1
+					p = 1
+					while p <= elen do
+						local t2; t2, p = read_varint(entry, p)
+						local w2, f2 = t2 % 8, math.floor(t2 / 8)
+						if w2 == 2 then
+							local l2; l2, p = read_varint(entry, p)
+							if f2 == 2 then
+								local dp, de = p, p + l2 - 1
+								local dtype, dval = 0, ""
+								while dp <= de do
+									local t3; t3, dp = read_varint(entry, dp)
+									local w3, f3 = t3 % 8, math.floor(t3 / 8)
+									if w3 == 0 then
+										local v3; v3, dp = read_varint(entry, dp)
+										if f3 == 1 then dtype = v3 end
+									elseif w3 == 2 then
+										local l3; l3, dp = read_varint(entry, dp)
+										if f3 == 2 then dval = entry:sub(dp, dp + l3 - 1) end
+										dp = dp + l3
+									else break end
+								end
+								if dval ~= "" and (dtype == 2 or dtype == 3) then
+									dval = dval:lower()
+									local target = (dtype == 3) and fmap or smap
+									local old = target[dval]
+									if not old then
+										target[dval] = norm
+										domains = domains + 1
+									elseif prio > tag_prio(old) then
+										target[dval] = norm
+									end
+								end
+							end
+							p = p + l2
+						elseif w2 == 0 then
+							local _; _, p = read_varint(entry, p)
+						else break end
+					end
+				end
+			else
+				f:seek("cur", slen)
+			end
+		elseif wire == 0 then
+			if not read_varint_file(f) then break end
+		else
+			break
+		end
+	end
+	f:close()
+
+	geosite_suffix_map = smap
+	geosite_full_map   = fmap
+	geosite_info = {
+		loaded  = true,
+		path    = path,
+		tags    = tags,
+		domains = domains,
+		sig     = sig,
+	}
+	collectgarbage("collect")
+end
+
+local function lookup_suffix_table(map, host)
+	local h = host
+	while h do
+		local hit = map[h]
+		if hit then return hit end
+		h = h:match("^[^%.]+%.(.+)$")
+	end
+	return nil
+end
+
+local function format_geosite_label(code)
+	if GEOSITE_LABELS[code] then
+		return code:lower(), GEOSITE_LABELS[code]
+	end
+	local pretty = code:lower():gsub("%-", " "):gsub("(%a)([%w]*)", function(a, b)
+		return a:upper() .. b
+	end)
+	return code:lower(), pretty
+end
 
 local function classify_destination(host, ndpi_app, proto)
 	local h = (host or ""):lower()
 	if h ~= "" then
+		-- 1. User custom domain overrides (/etc/netaudit/custom-domains.conf)
+		local custom = lookup_suffix_table(custom_suffix_map, h)
+		if custom then
+			return custom.key, custom.label
+		end
+
+		-- 2. Micro built-in CN sub-app splits (WeChat / Alipay / Taobao / ChatGPT)
 		local dotted = "." .. h
-		for _, rule in ipairs(DOMAIN_RULES) do
+		for _, rule in ipairs(SUBAPP_RULES) do
 			if dotted:match(rule[1]) or h:match(rule[1]) then
 				return rule[2], rule[3]
 			end
 		end
+
+		-- 3. Automatic geosite.dat lookup (1,400+ community brands & apps)
+		if geosite_info.loaded then
+			local code = geosite_full_map[h] or lookup_suffix_table(geosite_suffix_map, h)
+			if code then
+				return format_geosite_label(code)
+			end
+		end
 	end
 
+	-- 4. Fallback to nDPI detected application
 	if ndpi_app and ndpi_app ~= "" and ndpi_app:lower() ~= "unknown" then
 		local key = ndpi_app:lower():gsub("^netify%.", ""):gsub("[^a-z0-9_]", "_")
-		local label = NDPI_APP_LABELS[key]
-		if not label then
-			label = key:gsub("_", " "):gsub("^%l", string.upper)
+		local up = key:upper()
+		if GEOSITE_LABELS[up] then
+			return key, GEOSITE_LABELS[up]
 		end
+		local label = key:gsub("_", " "):gsub("^%l", string.upper)
 		return key, label
 	end
 
+	-- 5. Fallback to clean root domain (respects 2-level TLDs like .com.cn)
 	if h ~= "" and not h:match("^%d+%.%d+%.%d+%.%d+$") and not h:find(":") then
 		local root = h:match("([%w%-]+%.com%.cn)$")
 			or h:match("([%w%-]+%.net%.cn)$")
@@ -410,8 +603,8 @@ end
 
 local xray_log_ino = nil
 local xray_log_pos = 0
-local xray_routes_exact = {}   -- "src_ip:src_port>dst_ip:dst_port" -> { route, label, rule, ts }
-local xray_routes_src   = {}   -- "src_ip:src_port" -> { route, label, rule, ts }
+local xray_routes_exact = {}
+local xray_routes_src   = {}
 local xray_log_active   = false
 
 local function parse_xray_outbound(outbound)
@@ -424,15 +617,12 @@ local function parse_xray_outbound(outbound)
 	elseif low == "dns-out" then
 		return nil, nil, nil
 	end
-	-- Format in PassWall2: "default:Reality — managed users-owner" or "ProxyFront:..."
 	local prefix = ob:match("^([^:]+):") or ob
 	if #prefix > 20 then prefix = prefix:sub(1, 20) end
 	return "proxy", "代理 (" .. prefix .. ")", prefix
 end
 
 local function ingest_xray_log_line(line, now)
-	-- Example:
-	-- 2026/11/29 05:32:17.664343 from 192.168.100.148:63931 accepted tcp:198.18.163.15:443 [tcp_redir -> default:Reality — managed users-owner]
 	local src, dst, bracket = line:match("from%s+(%S+)%s+accepted%s+[%w]+:(%S+)%s+%[([^%]]+)%]")
 	if not src or not dst or not bracket then return end
 	if src == "DNS" or src:match("^127%.") or src:match("^%[::1%]") then return end
@@ -448,12 +638,7 @@ local function ingest_xray_log_line(line, now)
 	sip = strip_brackets(sip)
 	dip = strip_brackets(dip)
 
-	local entry = {
-		route = route,
-		label = label,
-		rule  = rule,
-		ts    = now,
-	}
+	local entry = { route = route, label = label, rule = rule, ts = now }
 	xray_routes_exact[sip .. ":" .. sport .. ">" .. dip .. ":" .. dport] = entry
 	xray_routes_src[sip .. ":" .. sport] = entry
 end
@@ -469,11 +654,9 @@ local function poll_xray_log(now)
 	local size = tonumber(st.size) or 0
 	local ino  = st.ino
 	if xray_log_ino ~= ino then
-		-- First open or log rotated: seed from tail (last 256 KiB)
 		xray_log_ino = ino
 		xray_log_pos = math.max(0, size - 262144)
 	elseif size < xray_log_pos then
-		-- Log truncated in place
 		xray_log_pos = 0
 	end
 
@@ -483,7 +666,6 @@ local function poll_xray_log(now)
 	if not f then return end
 	if xray_log_pos > 0 then
 		f:seek("set", xray_log_pos)
-		-- If we jumped into the middle of the file, discard the partial first line
 		if xray_log_pos == math.max(0, size - 262144) and xray_log_pos > 0 then
 			f:read("*l")
 		end
@@ -498,7 +680,6 @@ local function poll_xray_log(now)
 	xray_log_pos = f:seek() or size
 	f:close()
 
-	-- Prune stale entries
 	local cnt = 0
 	for k, v in pairs(xray_routes_exact) do
 		if (now - v.ts) > XRAY_ROUTE_TTL then
@@ -536,13 +717,7 @@ local function load_devices(router_mac)
 			local m = mac:lower()
 			if m ~= router_mac then
 				local display = (name and name ~= "*" and name ~= "") and name or ip
-				by_mac[m] = {
-					mac = m,
-					ip = ip,
-					name = display,
-					online = true,
-					expires = tonumber(ts) or 0,
-				}
+				by_mac[m] = { mac = m, ip = ip, name = display, online = true, expires = tonumber(ts) or 0 }
 				ip_to_mac[ip] = m
 			end
 		end
@@ -556,13 +731,7 @@ local function load_devices(router_mac)
 			if m ~= router_mac then
 				ip_to_mac[ip] = m
 				if not by_mac[m] then
-					by_mac[m] = {
-						mac = m,
-						ip = ip,
-						name = ip,
-						online = true,
-						expires = 0,
-					}
+					by_mac[m] = { mac = m, ip = ip, name = ip, online = true, expires = 0 }
 				end
 			end
 		end
@@ -572,7 +741,7 @@ local function load_devices(router_mac)
 end
 
 ---------------------------------------------------------------------
--- Conntrack summary (counts + byte counters + redirect/fwmark signal)
+-- Conntrack summary
 ---------------------------------------------------------------------
 
 local function read_conntrack_summary(lan_ip, redir_ports)
@@ -597,17 +766,16 @@ local function read_conntrack_summary(lan_ip, redir_ports)
 		if src then
 			local tx_b = line:match("dport=%d+%s+packets=%d+%s+bytes=(%d+)")
 			local after_first = line:match("dport=%d+%s+.-src=(.+)$")
-			local rsrc, rdst, rsport, rdport, rx_b
+			local rsrc, rsport, rx_b
 			if after_first then
-				rsrc, rdst, rsport, rdport = after_first:match("^(%S+)%s+dst=(%S+)%s+sport=(%d+)%s+dport=(%d+)")
+				rsrc, _, rsport = after_first:match("^(%S+)%s+dst=(%S+)%s+sport=(%d+)%s+dport=(%d+)")
 				rx_b = after_first:match("dport=%d+%s+packets=%d+%s+bytes=(%d+)")
 			end
 			local mark = tonumber(line:match("mark=(%d+)")) or 0
 			local rport_n = tonumber(rsport) or 0
 			local redirected = (lan_ip ~= "" and rsrc == lan_ip and redir_ports[rport_n] == true)
 			local tproxied   = (mark == PW2_FWMARK)
-			local key = src .. ":" .. sport .. ">" .. dst .. ":" .. dport
-			ct.by_tuple[key] = {
+			ct.by_tuple[src .. ":" .. sport .. ">" .. dst .. ":" .. dport] = {
 				tx = tonumber(tx_b) or 0,
 				rx = tonumber(rx_b) or 0,
 				redirected = redirected,
@@ -632,12 +800,9 @@ local flows        = {}
 local dns_hints    = {}
 local today = {
 	date      = today_str(os.time()),
-	tx        = 0,
-	rx        = 0,
-	proxy_tx  = 0,
-	proxy_rx  = 0,
-	direct_tx = 0,
-	direct_rx = 0,
+	tx        = 0, rx        = 0,
+	proxy_tx  = 0, proxy_rx  = 0,
+	direct_tx = 0, direct_rx = 0,
 }
 local netifyd_connected = false
 local last_checkpoint = 0
@@ -693,6 +858,14 @@ local function prune_flows(now)
 	end
 end
 
+local function reclassify_active_flows()
+	for _, rec in pairs(flows) do
+		local k, l = classify_destination(rec.host, rec.ndpi_app, rec.proto)
+		rec.app_key = k
+		rec.app_label = l
+	end
+end
+
 local function record_dns_hint(mac, host, now)
 	if not mac or mac == "" or not host or host == "" then return end
 	local list = dns_hints[mac]
@@ -705,26 +878,20 @@ local function record_dns_hint(mac, host, now)
 end
 
 local function resolve_flow_route(rec, ctb)
-	-- 1. Exact 5-tuple match from Xray access log (highest accuracy)
 	local exact_key = rec.local_ip .. ":" .. rec.local_port .. ">" .. rec.other_ip .. ":" .. rec.other_port
 	local xr = xray_routes_exact[exact_key]
-	if xr then
-		return xr.route, xr.label, xr.rule
-	end
+	if xr then return xr.route, xr.label, xr.rule end
 
-	-- 2. Source ip:port match from Xray access log (covers sniffed domain/FakeIP)
 	local src_key = rec.local_ip .. ":" .. rec.local_port
 	local xs = xray_routes_src[src_key]
 	if xs and (is_fake_ip(rec.other_ip) or (ctb and (ctb.redirected or ctb.tproxied))) then
 		return xs.route, xs.label, xs.rule
 	end
 
-	-- 3. Preserve previously matched Xray decision (if log entry aged out while long-lived flow persists)
 	if rec.route_source == "xray" and rec.route then
 		return rec.route, rec.route_label, rec.route_rule
 	end
 
-	-- 4. Conntrack kernel fallback
 	if ctb then
 		if ctb.redirected or ctb.tproxied then
 			return "proxy", "代理 (存量)", "conntrack"
@@ -733,7 +900,6 @@ local function resolve_flow_route(rec, ctb)
 		end
 	end
 
-	-- 5. FakeIP fallback
 	if is_fake_ip(rec.other_ip) then
 		return "proxy", "代理 (FakeIP)", "fakedns"
 	end
@@ -744,19 +910,13 @@ end
 local function credit_today_bytes(route, dtx, drx)
 	if dtx > 0 then
 		today.tx = today.tx + dtx
-		if route == "proxy" then
-			today.proxy_tx = today.proxy_tx + dtx
-		elseif route == "direct" then
-			today.direct_tx = today.direct_tx + dtx
-		end
+		if route == "proxy" then today.proxy_tx = today.proxy_tx + dtx
+		elseif route == "direct" then today.direct_tx = today.direct_tx + dtx end
 	end
 	if drx > 0 then
 		today.rx = today.rx + drx
-		if route == "proxy" then
-			today.proxy_rx = today.proxy_rx + drx
-		elseif route == "direct" then
-			today.direct_rx = today.direct_rx + drx
-		end
+		if route == "proxy" then today.proxy_rx = today.proxy_rx + drx
+		elseif route == "direct" then today.direct_rx = today.direct_rx + drx end
 	end
 end
 
@@ -829,14 +989,10 @@ local function handle_event(line, now)
 				route_label  = is_fake_ip(oip) and "代理 (FakeIP)" or "直连 (内核)",
 				route_rule   = is_fake_ip(oip) and "fakedns" or "kernel",
 				route_source = "init",
-				tx_bytes     = 0,
-				rx_bytes     = 0,
-				tick_tx      = 0,
-				tick_rx      = 0,
-				tx_rate      = 0,
-				rx_rate      = 0,
-				ct_tx        = 0,
-				ct_rx        = 0,
+				tx_bytes     = 0, rx_bytes = 0,
+				tick_tx      = 0, tick_rx  = 0,
+				tx_rate      = 0, rx_rate  = 0,
+				ct_tx        = 0, ct_rx    = 0,
 				first_seen   = now,
 				last_seen    = now,
 			}
@@ -885,6 +1041,19 @@ local function build_and_publish(now)
 	prune_flows(now)
 	poll_xray_log(now)
 
+	-- Hot-reload custom-domains.conf or updated geosite.dat seamlessly
+	local prev_custom = custom_mtime
+	if (now - last_custom_check) >= CUSTOM_CHECK_INTERVAL then
+		pcall(load_custom_domains, now)
+	end
+	local prev_geo = geosite_info.sig
+	if (now - last_geosite_check) >= GEOSITE_CHECK_INTERVAL then
+		pcall(load_geosite, now)
+	end
+	if custom_mtime ~= prev_custom or geosite_info.sig ~= prev_geo then
+		reclassify_active_flows()
+	end
+
 	local known_devs, ip_to_mac = load_devices(router_mac)
 	local ct = read_conntrack_summary(router_ip, redir_ports)
 
@@ -895,21 +1064,13 @@ local function build_and_publish(now)
 
 	for mac, dev in pairs(known_devs) do
 		device_map[mac] = {
-			mac            = mac,
-			ip             = dev.ip,
-			name           = dev.name,
-			tx_rate        = 0,
-			rx_rate        = 0,
-			proxy_tx_rate  = 0,
-			proxy_rx_rate  = 0,
-			direct_tx_rate = 0,
-			direct_rx_rate = 0,
-			tx_bytes       = 0,
-			rx_bytes       = 0,
-			flow_count     = 0,
-			proxy_flows    = 0,
-			direct_flows   = 0,
-			dests          = {},
+			mac = mac, ip = dev.ip, name = dev.name,
+			tx_rate = 0, rx_rate = 0,
+			proxy_tx_rate = 0, proxy_rx_rate = 0,
+			direct_tx_rate = 0, direct_rx_rate = 0,
+			tx_bytes = 0, rx_bytes = 0,
+			flow_count = 0, proxy_flows = 0, direct_flows = 0,
+			dests = {},
 		}
 	end
 
@@ -922,7 +1083,6 @@ local function build_and_publish(now)
 		local tuple_key = rec.local_ip .. ":" .. rec.local_port .. ">" .. rec.other_ip .. ":" .. rec.other_port
 		local ctb = ct.by_tuple[tuple_key]
 
-		-- Update routing decision using Xray log + conntrack
 		local r_type, r_label, r_rule = resolve_flow_route(rec, ctb)
 		if xray_routes_exact[tuple_key] or xray_routes_src[rec.local_ip .. ":" .. rec.local_port] then
 			rec.route_source = "xray"
@@ -973,21 +1133,15 @@ local function build_and_publish(now)
 		if not dm then
 			local kd = known_devs[mac]
 			dm = {
-				mac            = mac,
-				ip             = (kd and kd.ip) or rec.local_ip,
-				name           = (kd and kd.name) or rec.local_ip,
-				tx_rate        = 0,
-				rx_rate        = 0,
-				proxy_tx_rate  = 0,
-				proxy_rx_rate  = 0,
-				direct_tx_rate = 0,
-				direct_rx_rate = 0,
-				tx_bytes       = 0,
-				rx_bytes       = 0,
-				flow_count     = 0,
-				proxy_flows    = 0,
-				direct_flows   = 0,
-				dests          = {},
+				mac = mac,
+				ip = (kd and kd.ip) or rec.local_ip,
+				name = (kd and kd.name) or rec.local_ip,
+				tx_rate = 0, rx_rate = 0,
+				proxy_tx_rate = 0, proxy_rx_rate = 0,
+				direct_tx_rate = 0, direct_rx_rate = 0,
+				tx_bytes = 0, rx_bytes = 0,
+				flow_count = 0, proxy_flows = 0, direct_flows = 0,
+				dests = {},
 			}
 			device_map[mac] = dm
 		end
@@ -1015,21 +1169,11 @@ local function build_and_publish(now)
 		local dst = dest_map[rec.app_key]
 		if not dst then
 			dst = {
-				key          = rec.app_key,
-				name         = rec.app_label,
-				tx_rate      = 0,
-				rx_rate      = 0,
-				tx_bytes     = 0,
-				rx_bytes     = 0,
-				flow_count   = 0,
-				proxy_flows  = 0,
-				direct_flows = 0,
-				block_flows  = 0,
-				unencrypted  = false,
-				risk_reason  = nil,
-				_devices     = {},
-				_hosts       = {},
-				_rules       = {},
+				key = rec.app_key, name = rec.app_label,
+				tx_rate = 0, rx_rate = 0, tx_bytes = 0, rx_bytes = 0,
+				flow_count = 0, proxy_flows = 0, direct_flows = 0, block_flows = 0,
+				unencrypted = false, risk_reason = nil,
+				_devices = {}, _hosts = {}, _rules = {},
 			}
 			dest_map[rec.app_key] = dst
 		end
@@ -1042,22 +1186,16 @@ local function build_and_publish(now)
 		dst._devices[mac] = true
 		if rec.host ~= "" then dst._hosts[rec.host] = true end
 		if rec.route_label then dst._rules[rec.route_label] = true end
-		if rec.route == "proxy" then
-			dst.proxy_flows = dst.proxy_flows + 1
-		elseif rec.route == "direct" then
-			dst.direct_flows = dst.direct_flows + 1
-		elseif rec.route == "block" then
-			dst.block_flows = dst.block_flows + 1
-		end
+		if rec.route == "proxy" then dst.proxy_flows = dst.proxy_flows + 1
+		elseif rec.route == "direct" then dst.direct_flows = dst.direct_flows + 1
+		elseif rec.route == "block" then dst.block_flows = dst.block_flows + 1 end
 
 		if not rec.encrypted then
 			dst.unencrypted = true
 			dst.risk_reason = rec.risk_reason or "未加密"
 			unencrypted_map[rec.app_key] = {
-				key    = rec.app_key,
-				name   = rec.app_label,
-				host   = rec.host,
-				reason = rec.risk_reason or "未加密",
+				key = rec.app_key, name = rec.app_label,
+				host = rec.host, reason = rec.risk_reason or "未加密",
 				device = dm.name,
 			}
 		end
@@ -1067,27 +1205,17 @@ local function build_and_publish(now)
 		active_flows  = active_flows + 1
 
 		conn_list[#conn_list + 1] = {
-			digest      = rec.digest,
-			device_mac  = mac,
-			device_name = dm.name,
-			device_ip   = dm.ip,
-			host        = rec.host,
-			sni         = rec.sni,
-			other_ip    = rec.other_ip,
-			other_port  = rec.other_port,
-			app_key     = rec.app_key,
-			app_name    = rec.app_label,
-			proto       = rec.proto,
-			encrypted   = rec.encrypted,
-			risk_reason = rec.risk_reason,
-			route       = rec.route,
-			route_label = rec.route_label,
-			route_rule  = rec.route_rule,
-			tx_rate     = math.floor(rec.tx_rate + 0.5),
-			rx_rate     = math.floor(rec.rx_rate + 0.5),
-			tx_bytes    = rec.tx_bytes,
-			rx_bytes    = rec.rx_bytes,
-			last_seen   = rec.last_seen,
+			digest = rec.digest,
+			device_mac = mac, device_name = dm.name, device_ip = dm.ip,
+			host = rec.host, sni = rec.sni,
+			other_ip = rec.other_ip, other_port = rec.other_port,
+			app_key = rec.app_key, app_name = rec.app_label,
+			proto = rec.proto, encrypted = rec.encrypted, risk_reason = rec.risk_reason,
+			route = rec.route, route_label = rec.route_label, route_rule = rec.route_rule,
+			tx_rate = math.floor(rec.tx_rate + 0.5),
+			rx_rate = math.floor(rec.rx_rate + 0.5),
+			tx_bytes = rec.tx_bytes, rx_bytes = rec.rx_bytes,
+			last_seen = rec.last_seen,
 		}
 	end
 
@@ -1099,31 +1227,21 @@ local function build_and_publish(now)
 		local is_active = (dm.tx_rate + dm.rx_rate) > 0
 		if is_active then active_device_count = active_device_count + 1 end
 		local dev_route = "idle"
-		if dm.proxy_flows > 0 and dm.direct_flows > 0 then
-			dev_route = "mixed"
-		elseif dm.proxy_flows > 0 then
-			dev_route = "proxy"
-		elseif dm.direct_flows > 0 then
-			dev_route = "direct"
-		end
+		if dm.proxy_flows > 0 and dm.direct_flows > 0 then dev_route = "mixed"
+		elseif dm.proxy_flows > 0 then dev_route = "proxy"
+		elseif dm.direct_flows > 0 then dev_route = "direct" end
 		devices[#devices + 1] = {
-			mac            = dm.mac,
-			ip             = dm.ip,
-			name           = dm.name,
-			tx_rate        = math.floor(dm.tx_rate + 0.5),
-			rx_rate        = math.floor(dm.rx_rate + 0.5),
-			proxy_tx_rate  = math.floor(dm.proxy_tx_rate + 0.5),
-			proxy_rx_rate  = math.floor(dm.proxy_rx_rate + 0.5),
+			mac = dm.mac, ip = dm.ip, name = dm.name,
+			tx_rate = math.floor(dm.tx_rate + 0.5),
+			rx_rate = math.floor(dm.rx_rate + 0.5),
+			proxy_tx_rate = math.floor(dm.proxy_tx_rate + 0.5),
+			proxy_rx_rate = math.floor(dm.proxy_rx_rate + 0.5),
 			direct_tx_rate = math.floor(dm.direct_tx_rate + 0.5),
 			direct_rx_rate = math.floor(dm.direct_rx_rate + 0.5),
-			tx_bytes       = dm.tx_bytes,
-			rx_bytes       = dm.rx_bytes,
-			flow_count     = dm.flow_count,
-			proxy_flows    = dm.proxy_flows,
-			direct_flows   = dm.direct_flows,
-			route          = dev_route,
-			active         = is_active,
-			dest_keys      = dest_keys,
+			tx_bytes = dm.tx_bytes, rx_bytes = dm.rx_bytes,
+			flow_count = dm.flow_count,
+			proxy_flows = dm.proxy_flows, direct_flows = dm.direct_flows,
+			route = dev_route, active = is_active, dest_keys = dest_keys,
 		}
 	end
 	table.sort(devices, function(a, b)
@@ -1146,39 +1264,27 @@ local function build_and_publish(now)
 
 		local dst_route = "direct"
 		if dst.proxy_flows > 0 and dst.direct_flows > 0 then
-			dst_route = "mixed"
-			mixed_dest_count = mixed_dest_count + 1
+			dst_route = "mixed"; mixed_dest_count = mixed_dest_count + 1
 		elseif dst.proxy_flows > 0 then
-			dst_route = "proxy"
-			proxy_dest_count = proxy_dest_count + 1
+			dst_route = "proxy"; proxy_dest_count = proxy_dest_count + 1
 		elseif dst.block_flows > 0 and dst.direct_flows == 0 then
 			dst_route = "block"
 		else
-			dst_route = "direct"
-			direct_dest_count = direct_dest_count + 1
+			dst_route = "direct"; direct_dest_count = direct_dest_count + 1
 		end
 
 		local is_active = (dst.tx_rate + dst.rx_rate) > 0
 		if is_active then active_dest_count = active_dest_count + 1 end
 		destinations[#destinations + 1] = {
-			key          = dst.key,
-			name         = dst.name,
-			tx_rate      = math.floor(dst.tx_rate + 0.5),
-			rx_rate      = math.floor(dst.rx_rate + 0.5),
-			tx_bytes     = dst.tx_bytes,
-			rx_bytes     = dst.rx_bytes,
-			flow_count   = dst.flow_count,
-			proxy_flows  = dst.proxy_flows,
-			direct_flows = dst.direct_flows,
-			block_flows  = dst.block_flows,
-			route        = dst_route,
-			route_rules  = rule_arr,
-			device_count = #dev_arr,
-			device_macs  = dev_arr,
-			hosts        = host_arr,
-			unencrypted  = dst.unencrypted,
-			risk_reason  = dst.risk_reason,
-			active       = is_active,
+			key = dst.key, name = dst.name,
+			tx_rate = math.floor(dst.tx_rate + 0.5),
+			rx_rate = math.floor(dst.rx_rate + 0.5),
+			tx_bytes = dst.tx_bytes, rx_bytes = dst.rx_bytes,
+			flow_count = dst.flow_count,
+			proxy_flows = dst.proxy_flows, direct_flows = dst.direct_flows, block_flows = dst.block_flows,
+			route = dst_route, route_rules = rule_arr,
+			device_count = #dev_arr, device_macs = dev_arr, hosts = host_arr,
+			unencrypted = dst.unencrypted, risk_reason = dst.risk_reason, active = is_active,
 		}
 	end
 	table.sort(destinations, function(a, b)
@@ -1211,6 +1317,11 @@ local function build_and_publish(now)
 		status            = netifyd_connected and "ok" or "connecting",
 		netifyd_connected = netifyd_connected,
 		xray_log_active   = xray_log_active,
+		geosite = {
+			loaded  = geosite_info.loaded,
+			tags    = geosite_info.tags,
+			domains = geosite_info.domains,
+		},
 		summary = {
 			tx_rate             = math.floor(total_tx_rate + 0.5),
 			rx_rate             = math.floor(total_rx_rate + 0.5),
@@ -1270,6 +1381,9 @@ end
 local function main()
 	mkdir_p(STATE_DIR)
 	load_today_checkpoint()
+	local t0 = os.time()
+	pcall(load_custom_domains, t0)
+	pcall(load_geosite, t0)
 
 	local sock = nil
 	local buf = ""
@@ -1332,6 +1446,8 @@ if arg[1] == "--replay" and arg[2] then
 	mkdir_p(STATE_DIR)
 	netifyd_connected = true
 	local now = os.time()
+	pcall(load_custom_domains, now)
+	pcall(load_geosite, now)
 	local f = assert(io.open(arg[2], "r"))
 	for line in f:lines() do
 		line = line:gsub("\r$", "")
