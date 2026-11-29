@@ -15,8 +15,8 @@ if [[ -S "$SOCK" ]]; then
 fi
 
 echo "==> Packaging luci-app-netaudit files from $PKG_DIR"
-tar -C "$PKG_DIR/root" -cf - . | ssh "${SSH_OPTS[@]}" "$TARGET" 'tar -C / -xf -'
-tar -C "$PKG_DIR/htdocs" -cf - . | ssh "${SSH_OPTS[@]}" "$TARGET" 'tar -C /www -xf -'
+COPYFILE_DISABLE=1 tar -C "$PKG_DIR/root" -cf - . | ssh "${SSH_OPTS[@]}" "$TARGET" 'tar -C / -xf -'
+COPYFILE_DISABLE=1 tar -C "$PKG_DIR/htdocs" -cf - . | ssh "${SSH_OPTS[@]}" "$TARGET" 'tar -C /www -xf -'
 
 echo "==> Configuring permissions, netifyd (br-lan only), sysctl, and services"
 ssh "${SSH_OPTS[@]}" "$TARGET" '

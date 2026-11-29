@@ -50,9 +50,19 @@ local function load_state()
 end
 
 local function service_meta()
-	local netauditd_up = cmd_ok("pgrep -f '/usr/sbin/netauditd'")
-	local netifyd_up   = cmd_ok("pgrep -x netifyd")
-	local ver = read_cmd_line("netifyd -V | head -n1"):match("([%d%.]+)") or ""
+	local netauditd_up = cmd_ok("pgrep -f 'lua /usr/sbin/netauditd'")
+	local netifyd_up   = cmd_ok("pidof netifyd")
+	local ver = ""
+	local sraw = fs.readfile("/var/run/netifyd/status.json")
+	if sraw then
+		local sp = json.parse(sraw)
+		if type(sp) == "table" and sp.agent_version then
+			ver = tostring(sp.agent_version)
+		end
+	end
+	if ver == "" then
+		ver = read_cmd_line("(netifyd -V 2>&1) | head -n1"):match("([%d%.]+)") or ""
+	end
 	return {
 		ui_version        = VERSION,
 		daemon_version    = VERSION,
@@ -157,11 +167,9 @@ local methods = {
 }
 
 if arg[1] == "list" then
-	local rv = {}
-	for name, m in pairs(methods) do
-		rv[name] = m.args or {}
-	end
-	print(json.stringify(rv))
+	-- Emit exact JSON object schema (empty Lua tables serialize as [] in luci.jsonc,
+	-- which causes rpcd to reject methods with no arguments).
+	print('{"status":{},"flows":{"device":"string","app":"string","unencrypted_only":true,"query":"string"},"control":{"action":"string"}}')
 elseif arg[1] == "call" then
 	local method = arg[2]
 	local def = methods[method]
