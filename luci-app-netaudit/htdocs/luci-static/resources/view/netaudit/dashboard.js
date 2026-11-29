@@ -124,9 +124,9 @@ function detectDarkMode() {
 }
 
 function strokeWidthForRate(rate) {
-	if (!rate || rate <= 0) return 1.2;
-	var w = 1.6 + Math.log10(1 + rate / 512) * 2.1;
-	return Math.max(1.6, Math.min(7.5, w));
+	if (!rate || rate <= 0) return 1.4;
+	var w = 2.2 + Math.log10(1 + rate / 256) * 2.1;
+	return Math.max(2.2, Math.min(8.0, w));
 }
 
 function evalCubicBezier(p0, p1, p2, p3, t) {
@@ -161,7 +161,7 @@ return view.extend({
 			var link = document.createElement('link');
 			link.id = 'netaudit-stylesheet';
 			link.rel = 'stylesheet';
-			link.href = L.resource('netaudit/netaudit.css');
+			link.href = L.resource('netaudit/netaudit.css') + '?v=0.1.1';
 			document.head.appendChild(link);
 		}
 		return callStatus().catch(function() { return null; });
@@ -171,6 +171,10 @@ return view.extend({
 		var self = this;
 		this.state.data = initialData;
 		this.state.reducedMotion = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+
+		var svgEl = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+		svgEl.setAttribute('class', 'na-svg-layer');
+		svgEl.setAttribute('id', 'na-svg');
 
 		var root = E('div', { 'class': 'na-wrap' + (detectDarkMode() ? ' na-dark' : ''), 'id': 'na-wrap' }, [
 			// Top alert banner
@@ -209,7 +213,7 @@ return view.extend({
 
 			// Three-column Topology Stage
 			E('div', { 'class': 'na-stage', 'id': 'na-stage' }, [
-				E('svg', { 'class': 'na-svg-layer', 'id': 'na-svg' }),
+				svgEl,
 				E('canvas', { 'class': 'na-canvas-layer', 'id': 'na-canvas' }),
 
 				// Left: Devices
@@ -725,7 +729,23 @@ return view.extend({
 		dests.forEach(function(d) { destByKey[d.key] = d; });
 
 		var curves = [];
-		var svgPaths = [];
+		var SVG_NS = 'http://www.w3.org/2000/svg';
+		while (svg.firstChild) svg.removeChild(svg.firstChild);
+		var frag = document.createDocumentFragment();
+
+		function appendCurve(p0, p1, p2, p3, total, dimmed, width) {
+			var path = document.createElementNS(SVG_NS, 'path');
+			path.setAttribute('d', 'M' + p0.x.toFixed(1) + ',' + p0.y.toFixed(1)
+				+ ' C' + p1.x.toFixed(1) + ',' + p1.y.toFixed(1)
+				+ ' ' + p2.x.toFixed(1) + ',' + p2.y.toFixed(1)
+				+ ' ' + p3.x.toFixed(1) + ',' + p3.y.toFixed(1));
+			path.setAttribute('fill', 'none');
+			path.setAttribute('stroke', total > 0 ? activeColor : idleColor);
+			path.setAttribute('stroke-width', width.toFixed(1));
+			path.setAttribute('stroke-linecap', 'round');
+			path.setAttribute('opacity', dimmed ? '0.24' : '0.92');
+			frag.appendChild(path);
+		}
 
 		// Device -> Router curves
 		stage.querySelectorAll('.na-dev-card[data-mac]').forEach(function(card) {
@@ -743,13 +763,7 @@ return view.extend({
 			var dimmed = card.classList.contains('is-dimmed');
 			var width = strokeWidthForRate(total);
 
-			svgPaths.push('<path d="M' + p0.x.toFixed(1) + ',' + p0.y.toFixed(1)
-				+ ' C' + p1.x.toFixed(1) + ',' + p1.y.toFixed(1)
-				+ ' ' + p2.x.toFixed(1) + ',' + p2.y.toFixed(1)
-				+ ' ' + p3.x.toFixed(1) + ',' + p3.y.toFixed(1)
-				+ '" fill="none" stroke="' + (total > 0 ? activeColor : idleColor)
-				+ '" stroke-width="' + width.toFixed(1)
-				+ '" stroke-linecap="round" opacity="' + (dimmed ? '0.22' : '0.88') + '"/>');
+			appendCurve(p0, p1, p2, p3, total, dimmed, width);
 
 			if (total > 0 && !dimmed) {
 				curves.push({ p0: p0, p1: p1, p2: p2, p3: p3, tx: tx, rx: rx, width: width });
@@ -772,20 +786,14 @@ return view.extend({
 			var dimmed = card.classList.contains('is-dimmed');
 			var width = strokeWidthForRate(total);
 
-			svgPaths.push('<path d="M' + p0.x.toFixed(1) + ',' + p0.y.toFixed(1)
-				+ ' C' + p1.x.toFixed(1) + ',' + p1.y.toFixed(1)
-				+ ' ' + p2.x.toFixed(1) + ',' + p2.y.toFixed(1)
-				+ ' ' + p3.x.toFixed(1) + ',' + p3.y.toFixed(1)
-				+ '" fill="none" stroke="' + (total > 0 ? activeColor : idleColor)
-				+ '" stroke-width="' + width.toFixed(1)
-				+ '" stroke-linecap="round" opacity="' + (dimmed ? '0.22' : '0.88') + '"/>');
+			appendCurve(p0, p1, p2, p3, total, dimmed, width);
 
 			if (total > 0 && !dimmed) {
 				curves.push({ p0: p0, p1: p1, p2: p2, p3: p3, tx: tx, rx: rx, width: width });
 			}
 		});
 
-		svg.innerHTML = svgPaths.join('');
+		svg.appendChild(frag);
 		this.state.curves = curves;
 	},
 

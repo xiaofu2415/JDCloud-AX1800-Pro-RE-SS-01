@@ -11,8 +11,8 @@
 	--na-text-faint: #9aa1b0;
 	--na-up: #d97328;
 	--na-down: #3182bd;
-	--na-line-idle: #e2e5ec;
-	--na-line-active: #c8ceda;
+	--na-line-idle: #d6dbe5;
+	--na-line-active: #b6bfcf;
 	--na-alert-bg: #f6ce46;
 	--na-alert-text: #3a2e06;
 	--na-alert-btn-bg: #ffffff;
@@ -29,9 +29,10 @@
 
 	font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
 	color: var(--na-text);
-	max-width: 1180px;
+	width: 100%;
+	max-width: 1520px;
 	margin: 0 auto;
-	padding: 4px 0 20px;
+	padding: 12px 16px 24px;
 	box-sizing: border-box;
 }
 
@@ -171,11 +172,11 @@
 .na-stage {
 	position: relative;
 	display: grid;
-	grid-template-columns: minmax(240px, 290px) minmax(225px, 265px) minmax(265px, 315px);
+	grid-template-columns: minmax(250px, 310px) minmax(240px, 280px) minmax(280px, 340px);
 	justify-content: space-between;
 	align-items: center;
-	gap: 48px;
-	padding: 12px 0 24px;
+	gap: clamp(64px, 8vw, 180px);
+	padding: 12px 0 28px;
 	min-height: 440px;
 }
 
