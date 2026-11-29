@@ -173,11 +173,12 @@ def main():
                 xray = str(Path(sys.argv[3]).resolve())
                 probe = str(Path(self_path).with_name('quic-probe.py'))
                 identity = str(uuid.uuid4())
-                node = {'log':{'loglevel':'info'},
+                node = {'log':{'loglevel':'warning'},
                         'inbounds':[{'listen':'198.18.0.2','port':14443,'protocol':'vless',
                          'settings':{'clients':[{'id':identity}],'decryption':'none'}}],
-                        'outbounds':[{'protocol':'freedom'}]}
-                gateway = {'log':{'loglevel':'info'},
+                        'outbounds':[{'protocol':'freedom','settings':{
+                         'finalRules':[{'action':'allow','ip':['198.18.0.0/24','2001:db8:2::/64']}]}}]}
+                gateway = {'log':{'loglevel':'warning'},
                            'inbounds':[
                             {'tag':'tproxy-v4','listen':'0.0.0.0','port':12346,'protocol':'tunnel',
                              'settings':{'allowedNetwork':'tcp,udp','followRedirect':True},
