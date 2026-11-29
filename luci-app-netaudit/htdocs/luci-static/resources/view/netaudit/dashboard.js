@@ -407,15 +407,29 @@ return view.extend({
 	},
 
 	selectDevice: function(mac) {
-		this.state.selectedDevice = (this.state.selectedDevice === mac) ? null : mac;
-		this.state.selectedDest = null;
+		var nextDev = (this.state.selectedDevice === mac) ? null : mac;
+		this.state.selectedDevice = nextDev;
 		this.state.showAllDests = false;
+		// Keep selectedDest if the newly selected device also talks to it; otherwise clear it
+		if (nextDev && this.state.selectedDest) {
+			var conns = (this.state.data && this.state.data.connections) || [];
+			var hasMatch = conns.some(function(c) {
+				return c.device_mac === nextDev && c.app_key === this.state.selectedDest;
+			}.bind(this));
+			if (!hasMatch) this.state.selectedDest = null;
+		}
 		if (this.state.data) this.applyData(this.state.data);
 	},
 
 	selectDest: function(key) {
-		this.state.selectedDest = (this.state.selectedDest === key) ? null : key;
-		this.state.selectedDevice = null;
+		var nextDest = (this.state.selectedDest === key) ? null : key;
+		this.state.selectedDest = nextDest;
+		// Keep selectedDevice intact for compound (device ∩ destination) filtering!
+		if (nextDest && !this.state.detailOpen) {
+			this.state.detailOpen = true;
+			var card = document.getElementById('na-detail-card');
+			if (card) card.classList.add('is-open');
+		}
 		if (this.state.data) this.applyData(this.state.data);
 	},
 
@@ -802,7 +816,13 @@ return view.extend({
 		var d = this.state.data || {};
 		var total = (d.summary && d.summary.conntrack_total) || (d.connections ? d.connections.length : 0);
 		var tracked = d.connections ? d.connections.length : 0;
-		el.textContent = '· ' + tracked + ' 条已识别连接' + (total > tracked ? '（内核共 ' + total + ' 条）' : '');
+		var filtered = this.getFilteredConnections().length;
+		var hasFilter = !!(this.state.selectedDevice || this.state.selectedDest || this.state.unencryptedOnly || this.state.routeFilter !== 'all' || this.state.searchQuery);
+		if (hasFilter) {
+			el.textContent = '· 筛选后 ' + filtered + ' / 共 ' + tracked + ' 条连接' + (total > tracked ? '（内核共 ' + total + ' 条）' : '');
+		} else {
+			el.textContent = '· ' + tracked + ' 条已识别连接' + (total > tracked ? '（内核共 ' + total + ' 条）' : '');
+		}
 	},
 
 	renderFilterChips: function() {
@@ -810,21 +830,39 @@ return view.extend({
 		var bar = document.getElementById('na-filter-chips');
 		if (!bar) return;
 		var allConns = (this.state.data && this.state.data.connections) || [];
-		var proxyCount = allConns.filter(function(c) { return c.route === 'proxy'; }).length;
-		var directCount = allConns.filter(function(c) { return c.route === 'direct'; }).length;
-		var ueCount = allConns.filter(function(c) { return !c.encrypted; }).length;
+		var selDev = this.state.selectedDevice;
+		var selDest = this.state.selectedDest;
+		// Compute route/unencrypted chip counts within the currently selected device/destination scope
+		var scopedConns = allConns.filter(function(c) {
+			if (selDev && c.device_mac !== selDev) return false;
+			if (selDest && c.app_key !== selDest) return false;
+			return true;
+		});
+		var proxyCount = scopedConns.filter(function(c) { return c.route === 'proxy'; }).length;
+		var directCount = scopedConns.filter(function(c) { return c.route === 'direct'; }).length;
+		var ueCount = scopedConns.filter(function(c) { return !c.encrypted; }).length;
 		var rf = this.state.routeFilter || 'all';
 
-		var html = '<button type="button" class="na-chip-btn' + (rf === 'all' && !this.state.unencryptedOnly ? ' is-active' : '') + '" data-dfilter="all">全部 (' + allConns.length + ')</button>'
+		var html = '<button type="button" class="na-chip-btn' + (rf === 'all' && !this.state.unencryptedOnly ? ' is-active' : '') + '" data-dfilter="all">全部 (' + scopedConns.length + ')</button>'
 			+ '<button type="button" class="na-chip-btn' + (rf === 'proxy' ? ' is-active' : '') + '" data-dfilter="proxy">代理 (' + proxyCount + ')</button>'
 			+ '<button type="button" class="na-chip-btn' + (rf === 'direct' ? ' is-active' : '') + '" data-dfilter="direct">直连 (' + directCount + ')</button>'
 			+ '<button type="button" class="na-chip-btn' + (this.state.unencryptedOnly ? ' is-active' : '') + '" data-dfilter="unenc">未加密 (' + ueCount + ')</button>';
 
-		if (this.state.selectedDevice) {
-			html += '<button type="button" class="na-chip-btn is-active" data-clear="dev">设备筛选 ×</button>';
+		if (selDev) {
+			var devLabel = selDev;
+			var devs = (this.state.data && this.state.data.devices) || [];
+			for (var i = 0; i < devs.length; i++) {
+				if (devs[i].mac === selDev) { devLabel = devs[i].name || devs[i].ip || selDev; break; }
+			}
+			html += '<button type="button" class="na-chip-btn is-active" data-clear="dev">设备: ' + escHtml(devLabel) + ' ×</button>';
 		}
-		if (this.state.selectedDest) {
-			html += '<button type="button" class="na-chip-btn is-active" data-clear="dest">去向筛选 ×</button>';
+		if (selDest) {
+			var destLabel = selDest;
+			var dests = this.getScopedDestinations();
+			for (var j = 0; j < dests.length; j++) {
+				if (dests[j].key === selDest) { destLabel = dests[j].name || selDest; break; }
+			}
+			html += '<button type="button" class="na-chip-btn is-active" data-clear="dest">去向: ' + escHtml(destLabel) + ' ×</button>';
 		}
 		bar.innerHTML = html;
 
@@ -844,7 +882,10 @@ return view.extend({
 		});
 		bar.querySelectorAll('[data-clear]').forEach(function(btn) {
 			btn.addEventListener('click', function() {
-				self.clearSelection();
+				var target = btn.getAttribute('data-clear');
+				if (target === 'dev') self.state.selectedDevice = null;
+				else if (target === 'dest') self.state.selectedDest = null;
+				self.applyData(self.state.data);
 			});
 		});
 	},

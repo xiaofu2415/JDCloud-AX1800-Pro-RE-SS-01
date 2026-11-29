@@ -254,6 +254,7 @@ local DOMAIN_RULES = {
 	{ "%.bdurl%.net$",              "baidu",      "百度" },
 	{ "%.163%.com$",                "netease",    "网易" },
 	{ "%.126%.net$",                "netease",    "网易" },
+	{ "%.netease%.com$",            "netease",    "网易" },
 	{ "%.pinduoduo%.com$",          "pdd",        "拼多多" },
 	{ "%.yangkeduo%.com$",          "pdd",        "拼多多" },
 	{ "%.xiaohongshu%.com$",        "xhs",        "小红书" },
