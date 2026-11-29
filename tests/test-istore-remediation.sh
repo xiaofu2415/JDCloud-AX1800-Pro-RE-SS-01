@@ -43,7 +43,9 @@ passwall_hardener="$repo_root/.github/scripts/harden-passwall2-xray.sh"
 passwall_shunt_hardener="$repo_root/.github/scripts/harden-passwall2-shunt-defaults.sh"
 xray_verifier="$repo_root/.github/scripts/verify-xray-core.sh"
 quickstart_ui_hardener="$repo_root/.github/scripts/harden-quickstart-status-ui.sh"
+quickstart_menu_hardener="$repo_root/.github/scripts/harden-quickstart-menus.sh"
 quickstart_docker_hardener="$repo_root/.github/scripts/harden-quickstart-no-docker.sh"
+quickstart_defaults="$repo_root/files/etc/uci-defaults/93-re-ss-01-quickstart"
 channel_hardener="$repo_root/.github/scripts/harden-channel-analysis.sh"
 samba_acl_verifier="$repo_root/.github/scripts/verify-samba4-acl.sh"
 temperature_helper="$repo_root/files/usr/libexec/re-ss-01-cpu-temperature"
@@ -61,7 +63,9 @@ require_executable "$passwall_hardener"
 require_executable "$passwall_shunt_hardener"
 require_executable "$xray_verifier"
 require_executable "$quickstart_ui_hardener"
+require_executable "$quickstart_menu_hardener"
 require_executable "$quickstart_docker_hardener"
+require_executable "$quickstart_defaults"
 require_executable "$channel_hardener"
 require_executable "$samba_acl_verifier"
 require_executable "$temperature_helper"
@@ -92,6 +96,7 @@ require_match "$workflow" 'bash \.github/scripts/harden-passwall2-xray\.sh openw
 require_match "$workflow" 'bash \.github/scripts/harden-passwall2-shunt-defaults\.sh openwrt/feeds/passwall2/luci-app-passwall2/root/usr/share/passwall2/0_default_config'
 require_match "$workflow" 'bash \.github/scripts/verify-xray-core\.sh openwrt/feeds/packages'
 require_match "$workflow" 'bash \.github/scripts/harden-quickstart-status-ui\.sh openwrt/feeds/nas_luci/luci/luci-app-quickstart'
+require_match "$workflow" 'bash \.github/scripts/harden-quickstart-menus\.sh openwrt/feeds/nas_luci/luci/luci-app-quickstart/luasrc/controller/quickstart\.lua'
 require_match "$workflow" 'bash \.github/scripts/harden-quickstart-no-docker\.sh openwrt/feeds/nas_luci/luci/luci-app-quickstart/luasrc/view/quickstart/main\.htm'
 require_match "$workflow" 'bash \.github/scripts/harden-channel-analysis\.sh openwrt/feeds/luci/modules/luci-mod-status/htdocs/luci-static/resources/view/status/channel_analysis\.js'
 require_match "$workflow" 'CONFIG_PACKAGE_\$\{package\}=y'
@@ -99,11 +104,14 @@ require_match "$workflow" 'cp -a luci-app-netaudit openwrt/package/luci-app-neta
 require_text "$repo_root/versions/istore.version" '0.1.0-rc.6'
 
 require_match "$temperature_controller" 're_ss_01_cpu_temperature'
+require_match "$temperature_controller" 're_ss_01_home_summary'
 require_match "$temperature_controller" 're-ss-01-cpu-temperature'
 require_match "$temperature_controller" 'cpuTemperature'
 require_match "$temperature_adapter" '__reSs01TemperatureAdapter'
 require_match "$temperature_adapter" '/cgi-bin/luci/admin/status/re_ss_01_cpu_temperature'
+require_match "$temperature_adapter" '/cgi-bin/luci/admin/status/re_ss_01_home_summary'
 require_match "$temperature_adapter" 'cpuTemperature'
+require_text "$quickstart_defaults" "uci -q set quickstart.main.disable_update_check='1'"
 
 packages="$($required_packages istore)"
 if grep -Fxq 'luci-app-dockerman' <<< "$packages"; then
@@ -346,6 +354,29 @@ if "$quickstart_ui_hardener" "$unknown_quickstart" >/dev/null 2>&1; then
   exit 1
 fi
 diff -u "$temporary/unknown-quickstart-before.htm" "$unknown_quickstart/luasrc/view/quickstart/main.htm"
+
+quickstart_controller="$temporary/quickstart.lua"
+cp "$repo_root/tests/fixtures/quickstart/quickstart.lua" "$quickstart_controller"
+"$quickstart_menu_hardener" "$quickstart_controller"
+if grep -Eq 'entry\(\{"admin", ("network_guide"|"nas", "(raid|smart)")' "$quickstart_controller"; then
+  echo "QuickStart menu hardener must remove NetworkGuide, RAID, and S.M.A.R.T. entries" >&2
+  exit 1
+fi
+grep -Fq 'entry({"admin", "quickstart"}' "$quickstart_controller"
+grep -Fq 'entry({"admin", "network", "interfaceconfig"}' "$quickstart_controller"
+cp "$quickstart_controller" "$temporary/quickstart-lua-after-once.lua"
+"$quickstart_menu_hardener" "$quickstart_controller"
+diff -u "$temporary/quickstart-lua-after-once.lua" "$quickstart_controller"
+
+unknown_qs_controller="$temporary/unknown-quickstart.lua"
+cp "$repo_root/tests/fixtures/quickstart/quickstart.lua" "$unknown_qs_controller"
+printf '\n-- upstream changed\n' >> "$unknown_qs_controller"
+cp "$unknown_qs_controller" "$temporary/unknown-qs-controller-before.lua"
+if "$quickstart_menu_hardener" "$unknown_qs_controller" >/dev/null 2>&1; then
+  echo "QuickStart menu hardener must reject an unknown upstream controller" >&2
+  exit 1
+fi
+diff -u "$temporary/unknown-qs-controller-before.lua" "$unknown_qs_controller"
 
 samba_feed="$temporary/samba4"
 mkdir -p "$samba_feed/root/usr/share/rpcd/acl.d"

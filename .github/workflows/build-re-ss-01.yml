@@ -199,6 +199,7 @@ jobs:
         run: |
           if [[ "${{ steps.variant.outputs.variant }}" == "istore" ]]; then
             bash .github/scripts/harden-quickstart-status-ui.sh openwrt/feeds/nas_luci/luci/luci-app-quickstart
+            bash .github/scripts/harden-quickstart-menus.sh openwrt/feeds/nas_luci/luci/luci-app-quickstart/luasrc/controller/quickstart.lua
           fi
 
       - name: Install luci-app-netaudit package

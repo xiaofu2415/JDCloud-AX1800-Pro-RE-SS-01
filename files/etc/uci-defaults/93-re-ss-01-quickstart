@@ -1,0 +1,8 @@
+#!/bin/sh
+
+# Disable QuickStart's online iStoreOS OTA update banner on RE-SS-01 LibWrt builds
+# so users are not prompted to cross-flash an incompatible iStoreOS firmware image.
+uci -q set quickstart.main.disable_update_check='1'
+uci -q commit quickstart
+
+exit 0
