@@ -195,16 +195,6 @@ return view.extend({
 		svgEl.setAttribute('id', 'na-svg');
 
 		var root = E('div', { 'class': 'na-wrap' + (detectDarkMode() ? ' na-dark' : ''), 'id': 'na-wrap' }, [
-			// Top alert banner
-			E('div', { 'class': 'na-alert', 'id': 'na-alert' }, [
-				E('span', { 'id': 'na-alert-text' }),
-				E('button', {
-					'class': 'na-alert-btn',
-					'type': 'button',
-					'click': function() { self.openUnencryptedDetail(); }
-				}, '查看')
-			]),
-
 			// Legend & quick controls
 			E('div', { 'class': 'na-toolbar' }, [
 				E('div', { 'class': 'na-legend' }, [
@@ -457,7 +447,6 @@ return view.extend({
 		}
 
 		this.renderRouteTabs();
-		this.renderAlert();
 		this.renderDevices();
 		this.renderRouter();
 		this.renderDestinations();
