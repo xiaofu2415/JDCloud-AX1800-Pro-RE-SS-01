@@ -151,6 +151,8 @@ feed_file="$temporary/etc/apk/repositories.d/custom.list"
 printf '%s\n' \
   '# keep comments and order' \
   'https://mirrors.vsean.net/openwrt/releases/25.12.2/packages/aarch64_cortex-a53/istore/packages.adb' \
+  'https://downloads.immortalwrt.org/releases/25.12-SNAPSHOT/packages/aarch64_cortex-a53/base/packages.adb' \
+  'https://downloads.immortalwrt.org/releases/25.12-SNAPSHOT/packages/aarch64_cortex-a53/passwall2/packages.adb' \
   'https://downloads.openwrt.org/releases/25.12.2/targets/qualcommax/ipq60xx/packages.adb' \
   'https://mirrors.vsean.net/openwrt/releases/25.12.2/packages/aarch64_cortex-a53/passwall2/packages.adb' \
   'https://istore.istoreos.com/repo-apk/all/compat/packages.adb' \
@@ -159,6 +161,7 @@ printf '%s\n' \
 cp "$feed_file" "$temporary/before.list"
 "$normalize" "$temporary"
 grep -Fqx '# keep comments and order' "$feed_file"
+grep -Fqx 'https://downloads.immortalwrt.org/releases/25.12-SNAPSHOT/packages/aarch64_cortex-a53/base/packages.adb' "$feed_file"
 grep -Fqx 'https://downloads.openwrt.org/releases/25.12.2/targets/qualcommax/ipq60xx/packages.adb' "$feed_file"
 grep -Fqx 'https://istore.istoreos.com/repo-apk/all/compat/packages.adb' "$feed_file"
 if grep -Eq '/(istore|passwall2|video)/packages\.adb' "$feed_file"; then
@@ -168,6 +171,18 @@ fi
 cp "$feed_file" "$temporary/after-once.list"
 "$normalize" "$temporary"
 diff -u "$temporary/after-once.list" "$feed_file"
+
+grep -Fq 'command -v stat' "$normalize"
+no_stat_bin="$temporary/no-stat-bin"
+mkdir -p "$no_stat_bin"
+for cmd in sh awk mktemp chmod cmp mv rm; do
+  ln -s "$(command -v "$cmd")" "$no_stat_bin/$cmd"
+done
+no_stat_root="$temporary/no-stat-root"
+mkdir -p "$no_stat_root/etc/apk/repositories.d"
+cp "$temporary/before.list" "$no_stat_root/etc/apk/repositories.d/distfeeds.list"
+PATH="$no_stat_bin" "$normalize" "$no_stat_root"
+diff -u "$temporary/after-once.list" "$no_stat_root/etc/apk/repositories.d/distfeeds.list"
 
 passwall_feed="$temporary/passwall"
 mkdir -p "$passwall_feed/root/usr/share/passwall2"

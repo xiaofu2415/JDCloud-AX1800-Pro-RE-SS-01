@@ -1,8 +1,10 @@
 #!/bin/sh
 
-# Remove only the nine LibWrt package feeds that were observed to be published
-# under an unavailable mirror.  The optional root argument is used by the
-# repository tests; firmware execution uses the real filesystem root.
+# Remove only the nine third-party LibWrt package feeds that are not published
+# on upstream ImmortalWrt or mirrors.vsean.net mirrors. Matching both origins
+# avoids any ordering race with 99-default-settings-chinese rewriting
+# downloads.immortalwrt.org to mirrors.vsean.net. The optional root argument is
+# used by the repository tests; firmware execution uses the real filesystem root.
 set -eu
 
 root="${1:-/}"
@@ -19,11 +21,15 @@ for repository_file in "$repository_dir"/*.list; do
 	trap cleanup EXIT HUP INT TERM
 
 	awk '
-		$0 ~ "^https://mirrors\\.vsean\\.net/openwrt/releases/[^[:space:]]+/(istore|mosdns|nas|nas_luci|nss_packages|passwall2|passwall_packages|sqm_scripts_nss|video)/packages\\.adb([[:space:]]*)$" { next }
+		$0 ~ "^https://(mirrors\\.vsean\\.net/openwrt|downloads\\.immortalwrt\\.org)/releases/[^[:space:]]+/(istore|mosdns|nas|nas_luci|nss_packages|passwall2|passwall_packages|sqm_scripts_nss|video)/packages\\.adb([[:space:]]*)$" { next }
 		{ print }
 	' "$repository_file" > "$temporary_file"
 
-	mode="$(stat -c '%a' "$repository_file" 2>/dev/null || stat -f '%Lp' "$repository_file")"
+	if command -v stat >/dev/null 2>&1; then
+		mode="$(stat -c '%a' "$repository_file" 2>/dev/null || stat -f '%Lp' "$repository_file")"
+	else
+		mode="0644"
+	fi
 	chmod "$mode" "$temporary_file"
 	if cmp -s "$repository_file" "$temporary_file"; then
 		rm -f "$temporary_file"
