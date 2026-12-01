@@ -17,13 +17,7 @@ mount
 
 ## storage 分区
 
-稳定候选固件的 `/etc/config/fstab` 已写入上述 UUID，并以 `rw,noatime` 挂载到 `/mnt/storage`。UUID 或文件系统类型不匹配时，挂载会失败并保留分区原状；不会回退到按设备号盲挂载，也不会运行 `mkfs`。下一版固件不包含 Docker/Dockerman；若仅用于 Samba，可创建：
-
-```text
-/mnt/storage/share    Samba 共享目录
-```
-
-Samba 默认关闭。启用前，先确认该挂载在重启后稳定出现，并检查剩余空间、目录属主和权限。首次启动或升级后建议验证：
+稳定候选固件的 `/etc/config/fstab` 已写入上述 UUID，并以 `rw,noatime` 挂载到 `/mnt/storage`。UUID 或文件系统类型不匹配时，挂载会失败并保留分区原状；不会回退到按设备号盲挂载，也不会运行 `mkfs`。当前基线已移除 `Docker/Dockerman` 与 `Samba4 / wsdd2`（保留 `block-mount`），`/mnt/storage` 作为通用持久化数据目录使用；如有自定义服务使用该目录，先确认挂载在重启后稳定出现，并检查剩余空间、目录属主和权限。首次启动或升级后建议验证：
 
 ```sh
 mountpoint -q /mnt/storage && df -h /mnt/storage
@@ -45,4 +39,4 @@ free -h
 
 ## 回滚边界
 
-挂载或启用 swap 后如果出现启动、Samba 或升级异常，先在 LuCI 中停用相关服务，再卸载对应分区并移除对应 fstab 条目。任何存储变更都应保留 U-Boot Web 或已验证的 factory 恢复路径。稳定候选验收仍要记录重启后 `findmnt /mnt/storage`、`swapon --show` 和可写测试结果。
+挂载或启用 swap 后如果出现启动、挂载或升级异常，先在 LuCI 中停用相关服务，再卸载对应分区并移除对应 fstab 条目。任何存储变更都应保留 U-Boot Web 或已验证的 factory 恢复路径。稳定候选验收仍要记录重启后 `findmnt /mnt/storage`、`swapon --show` 和可写测试结果。

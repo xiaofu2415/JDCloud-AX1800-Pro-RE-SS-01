@@ -29,7 +29,7 @@ iStore 可以显示软件列表，但其中单个应用不保证兼容 LibWrt 25
 
 两个变体都预装 PassWall2、MosDNS、AdGuard Home、nlbwmon、Tailscale、SQM、Argon、Bootstrap 和简体中文。PassWall2 的全局主开关、MosDNS、AdGuard Home、Tailscale 与 SQM 首次启动保持关闭；PassWall2 的 init 服务保持启用，因此用户在 LuCI 打开主开关并保存后可直接启动，不会再遇到“主开关已开但启动项仍禁用”。nlbwmon 默认启用，数据每 5 分钟提交一次并保留 3 期数据库。Docker/Dockerman 不纳入下一版基线，以减少固件体积、依赖和误启用风险。PassWall2 的首次启动策略会把内置 `DirectFront`、`DirectGame` 分流规则固定到“直连”；默认不会接管流量。
 
-iStore 变体另外包含 QuickStart、iStore、Samba 和 LuCI Web 终端。QuickStart 是落地首页，不是完整主题；标准 LuCI 页面仍由 Argon 渲染，Bootstrap 作为恢复主题。QuickStart 的自动改网服务和 WAN 事件钩子已禁用，LAN、WAN、DHCP 与无线设置应只通过标准 LuCI 管理；不要使用 QuickStart 网络向导。Samba、PassWall2、MosDNS、AdGuard Home、Tailscale 和 SQM 默认关闭，QuickStart 不再展示 Docker 卡片。固件按已核验的 RE-SS-01 分区 UUID 持久化 `/mnt/storage` 与低优先级 swap；没有匹配 UUID 或文件系统时不会格式化、覆盖或自动接管分区。固件不添加默认凭据，也不为 ttyd 新增 WAN 防火墙开放规则。首次登录后必须设置安全的 root 密码。
+iStore 变体另外包含 QuickStart、iStore、NetAudit 网络审计（本地模式 `netifyd`）、Tailscale 管理页、FastNet 和 LuCI Web 终端；`Samba4 / wsdd2` 与 `Docker/Dockerman` 已从 iStore 基线中移除（保留 `block-mount` 支撑 `/mnt/storage` 与 swap）。QuickStart 是落地首页，不是完整主题；标准 LuCI 页面仍由 Argon 渲染，Bootstrap 作为恢复主题。QuickStart 的自动改网服务和 WAN 事件钩子已禁用，并移除侧边栏冗余入口（`NetworkGuide`、`RAID`、`S.M.A.R.T.`，同步隐藏空置的 `NAS` 栏）及在线 OTA 更新提醒、默认隐藏未安装的空白占位卡片，同时在首页新增实时 **NetAudit（代理/直连实时与今日流量、IPv6 分流状态）** 与 **PassWall2 / Tailscale 运行状态卡片**；LAN、WAN、DHCP 与无线设置仍应只通过标准 LuCI 管理。内置 `luci-app-netaudit` 仅监听 `br-lan` 本地流且关闭云端上报，具备设备↔路由器↔去向三列实时拓扑、~45 个离线品牌 SVG 矢量 Logo 与彩色字母徽标、流式 `geosite.dat`（1,400+ 品牌）自动分类、设备与去向双向复合筛选、PassWall2/Xray 与 conntrack 双信号路由标注及「IPv4 代理 / IPv6 绕过」检测。PassWall2、MosDNS、AdGuard Home、Tailscale、FastNet 和 SQM 默认关闭。固件按已核验的 RE-SS-01 分区 UUID 持久化 `/mnt/storage` 与低优先级 swap；没有匹配 UUID 或文件系统时不会格式化、覆盖或自动接管分区。固件不添加默认凭据，也不为 ttyd 新增 WAN 防火墙开放规则。首次登录后必须设置安全的 root 密码。
 
 iStore 版全新安装时，Tailscale 开机自启默认关闭；使用本项目支持的 LibWrt 保留配置升级时，沿用升级前的自启选择。
 
@@ -41,7 +41,7 @@ iStore 版全新安装时，Tailscale 开机自启默认关闭；使用本项目
 - [构建指南](docs/BUILD.md)：手动选择变体、更新版本和处理失败。
 - [刷写指南](docs/FLASHING.md)：factory/sysupgrade 区别、SHA-256 校验和恢复基线。
 - [发布指南](docs/RELEASES.md)：版本、标签、文件名和 Latest/Prerelease 规则。
-- [存储策略](docs/STORAGE.md)：storage 分区、Samba 数据目录和 swap 的核验与回滚边界。
+- [存储策略](docs/STORAGE.md)：storage 分区与 swap 的核验与回滚边界。
 - [安全指南](SECURITY.md)：密码、管理界面、ttyd 和 WAN 暴露边界。
 
 用户可见变更记录见 [CHANGELOG.md](CHANGELOG.md)。本地仓库检查使用：
