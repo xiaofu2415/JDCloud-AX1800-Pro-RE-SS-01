@@ -1,0 +1,21 @@
+#!/bin/sh
+
+# LibWrt ships min_cache_ttl=3600 and use_stale_cache=3600 in /etc/config/dhcp.
+# PassWall2's dedicated dnsmasq inherits min-cache-ttl, stretching Xray FakeDNS
+# 1-second responses to 1 hour and breaking proxy domains for LAN clients after
+# any Xray restart. Remove the stock 3600-second overrides on install/upgrade
+# while leaving any other explicit user setting intact.
+changed=0
+if [ "$(uci -q get dhcp.@dnsmasq[0].min_cache_ttl 2>/dev/null)" = "3600" ]; then
+	uci -q delete dhcp.@dnsmasq[0].min_cache_ttl
+	changed=1
+fi
+if [ "$(uci -q get dhcp.@dnsmasq[0].use_stale_cache 2>/dev/null)" = "3600" ]; then
+	uci -q delete dhcp.@dnsmasq[0].use_stale_cache
+	changed=1
+fi
+if [ "$changed" = "1" ]; then
+	uci -q commit dhcp
+fi
+
+exit 0

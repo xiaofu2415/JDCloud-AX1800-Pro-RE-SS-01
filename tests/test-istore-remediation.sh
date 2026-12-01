@@ -45,6 +45,7 @@ xray_verifier="$repo_root/.github/scripts/verify-xray-core.sh"
 quickstart_ui_hardener="$repo_root/.github/scripts/harden-quickstart-status-ui.sh"
 quickstart_menu_hardener="$repo_root/.github/scripts/harden-quickstart-menus.sh"
 quickstart_docker_hardener="$repo_root/.github/scripts/harden-quickstart-no-docker.sh"
+dnsmasq_ttl_defaults="$repo_root/files/etc/uci-defaults/92-re-ss-01-dnsmasq-ttl"
 quickstart_defaults="$repo_root/files/etc/uci-defaults/93-re-ss-01-quickstart"
 channel_hardener="$repo_root/.github/scripts/harden-channel-analysis.sh"
 samba_acl_verifier="$repo_root/.github/scripts/verify-samba4-acl.sh"
@@ -65,6 +66,7 @@ require_executable "$xray_verifier"
 require_executable "$quickstart_ui_hardener"
 require_executable "$quickstart_menu_hardener"
 require_executable "$quickstart_docker_hardener"
+require_executable "$dnsmasq_ttl_defaults"
 require_executable "$quickstart_defaults"
 require_executable "$channel_hardener"
 require_executable "$samba_acl_verifier"
@@ -112,6 +114,9 @@ require_match "$temperature_adapter" '/cgi-bin/luci/admin/status/re_ss_01_cpu_te
 require_match "$temperature_adapter" '/cgi-bin/luci/admin/status/re_ss_01_home_summary'
 require_match "$temperature_adapter" 'cpuTemperature'
 require_text "$quickstart_defaults" "uci -q set quickstart.main.disable_update_check='1'"
+require_match "$dnsmasq_ttl_defaults" 'uci -q delete dhcp\.@dnsmasq\[0\]\.min_cache_ttl'
+require_match "$dnsmasq_ttl_defaults" 'uci -q delete dhcp\.@dnsmasq\[0\]\.use_stale_cache'
+require_match "$dnsmasq_ttl_defaults" 'uci -q commit dhcp'
 
 packages="$($required_packages istore)"
 if grep -Fxq 'luci-app-dockerman' <<< "$packages"; then

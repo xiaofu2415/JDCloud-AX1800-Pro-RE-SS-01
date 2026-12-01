@@ -9,6 +9,7 @@
 - 移除 `luci-app-samba4`、`samba4-server` 与 `wsdd2` 以降低固件体积与常驻开销；保留 `block-mount` 支撑 `/mnt/storage` 与 swap 挂载。
 - QuickStart 首页与菜单精简优化：构建阶段按 SHA-256 校验移除 `NetworkGuide`、`RAID`、`S.M.A.R.T.` 入口（使空置的 `NAS` 侧边栏彻底隐藏）；关闭 iStoreOS 在线 OTA 检查横幅；默认隐藏「网络向导」快捷卡片与未安装的空白占位模块；在 QuickStart 首页新增实时 **网络审计（代理/直连流量与 IPv6 状态）** 及 **PassWall2 / Tailscale 状态卡片**。
 - 修复 `re-ss-01-normalize-apk-feeds` 在 BusyBox 无 `stat` 环境下的兼容问题，并同时匹配 `downloads.immortalwrt.org` 与 `mirrors.vsean.net/openwrt` 下不存在的 9 个第三方源，消除与 `99-default-settings-chinese` 的执行顺序竞态及 QuickStart 首页软件源报错。
+- 清除 LibWrt 默认写入 `dhcp.@dnsmasq[0]` 的 `min_cache_ttl='3600'` 与 `use_stale_cache='3600'`，避免 PassWall2 专有 dnsmasq 将 Xray FakeDNS 短 TTL 拉长到 1 小时，导致 Xray 重启后客户端缓存过期 FakeIP 无法解析代理域名。
 - 修复 `tests/isolated-tproxy.py` 中 Xray 26.10.21 双栈 TPROXY 分离监听及 `freedom` 出站 `finalRules` 对隔离测试网段的放行。
 
 ## 0.1.0-rc.5
